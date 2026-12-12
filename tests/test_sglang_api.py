@@ -535,6 +535,70 @@ def main():
 
     check("12. Qwen4 anti-loop defaults + server-side /api/bench (4K KV pre-warm)", t_defaults_and_bench)
 
+    # 13. Mainstream Agent Gateway Protocol Coverage (Claude Code + Codex CLI)
+    def t_agent_protocol_coverage():
+        # HEAD /api/hello & POST /api/event_logging/batch
+        st, hdrs, _ = http_req("HEAD", "/api/hello")
+        assert st == 200, f"HEAD /api/hello -> {st}"
+        st, _, _ = http_req("POST", "/api/event_logging/batch", {"events": []})
+        assert st == 200, f"POST /api/event_logging/batch -> {st}"
+
+        # /v1/models display_name + description
+        st, _, raw = http_req("GET", "/v1/models")
+        assert st == 200
+        m0 = json.loads(raw)["data"][0]
+        assert m0.get("display_name") and m0.get("description"), m0
+
+        # OpenAI x-reasoning-included header + error x-should-retry=false
+        st, hdrs, _ = http_req("POST", "/v1/chat/completions", {
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "Reply OK."}],
+            "enable_thinking": False,
+            "max_tokens": 8,
+        })
+        lh = {k.lower(): v for k, v in hdrs.items()}
+        assert st == 200 and lh.get("x-reasoning-included") == "1", lh
+
+        # Anthropic safeguards / dangerous-tool-use-2026-09-03 clean 400 fallback
+        st, hdrs, raw = http_req("POST", "/v1/messages", {
+            "model": MODEL,
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "safeguards": [{"type": "dangerous_tool_use", "mode": "auto"}],
+        }, headers={"anthropic-beta": "dangerous-tool-use-2026-09-03"})
+        lh = {k.lower(): v for k, v in hdrs.items()}
+        assert st == 400 and lh.get("x-should-retry") == "false", (st, lh, raw)
+        err_msg = json.loads(raw)["error"]["message"]
+        assert "dangerous-tool-use-2026-09-03" in err_msg and "capability_rejected: beta_header:" in err_msg, err_msg
+
+        # Anthropic output_config.format (structured JSON) + mid-conversation system array + per-turn effort + tool_result is_error
+        st, _, raw = http_req("POST", "/v1/messages", {
+            "model": MODEL,
+            "max_tokens": 64,
+            "temperature": 0.0,
+            "output_config": {
+                "effort": "high",
+                "format": {
+                    "type": "json_schema",
+                    "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]},
+                },
+            },
+            "messages": [
+                {"role": "user", "content": "Call ping"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_1", "name": "ping", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "is_error": True, "content": "timeout"}]},
+                {"role": "system", "content": [{"type": "text", "text": "Be concise."}], "output_config": {"effort": "off"}},
+                {"role": "user", "content": "Return JSON with ok=false."},
+            ],
+        })
+        assert st == 200, raw.decode()
+        d = json.loads(raw)
+        txt = "".join(b.get("text", "") for b in d["content"] if b.get("type") == "text").strip()
+        assert json.loads(txt).get("ok") is False, txt
+        return f"hello=200 models=OK x-reasoning-included=1 safeguards_400=OK structured_out={txt}"
+
+    check("13. Agent protocol coverage (Claude Code + Codex CLI)", t_agent_protocol_coverage)
+
     passed = sum(1 for _, ok, _ in results if ok)
     print(f"\n=== RESULT: {passed}/{len(results)} PASSED ===", flush=True)
     if passed != len(results):

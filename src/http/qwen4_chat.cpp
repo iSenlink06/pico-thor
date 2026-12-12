@@ -413,6 +413,21 @@ std::pair<std::optional<bool>, std::string> Qwen4ChatEncoder::resolve_thinking_f
     if (raw_effort.empty()) raw_effort = first_nonempty(out_cfg, "effort");
     if (raw_effort.empty()) raw_effort = first_nonempty(thinking_obj, "effort");
 
+    // Per-turn effort override (Claude Code mid-conversation role="system" messages[].output_config.effort)
+    if (auto m_it = body.find("messages"); m_it != body.end() && m_it->is_array()) {
+        for (auto it = m_it->rbegin(); it != m_it->rend(); ++it) {
+            if (!it->is_object()) continue;
+            auto oc_it = it->find("output_config");
+            if (oc_it != it->end() && oc_it->is_object()) {
+                std::string per_turn = first_nonempty(*oc_it, "effort");
+                if (!per_turn.empty()) {
+                    raw_effort = std::move(per_turn);
+                    break;
+                }
+            }
+        }
+    }
+
     std::string eff = normalize_effort_alias(raw_effort);
 
     if (!thinking_obj.empty()) {
@@ -1328,12 +1343,18 @@ std::pair<ojson, ojson> anthropic_to_openai_messages(const ojson& body) {
             if (!m.is_object()) continue;
             std::string role = json_str_or_empty(m, "role");
             if (role.empty()) role = "user";
+            if (role == "developer") role = "system";
             auto c_it = m.find("content");
             if (c_it == m.end() || c_it->is_null()) {
+                // Skip empty effort-only mid-conversation system control entries
+                if (role == "system" && m.contains("output_config")) continue;
                 msgs.push_back(ojson{{"role", role}, {"content", ""}});
                 continue;
             }
             if (c_it->is_string()) {
+                if (role == "system" && c_it->get_ref<const std::string&>().empty() && m.contains("output_config")) {
+                    continue;
+                }
                 msgs.push_back(ojson{{"role", role}, {"content", *c_it}});
                 continue;
             }
@@ -1342,7 +1363,24 @@ std::pair<ojson, ojson> anthropic_to_openai_messages(const ojson& body) {
                 continue;
             }
 
-            if (role == "assistant") {
+            if (role == "system") {
+                std::string sys_txt;
+                bool first = true;
+                for (const auto& blk : *c_it) {
+                    if (blk.is_object() && json_str_or_empty(blk, "type") == "text") {
+                        if (!first) sys_txt.push_back('\n');
+                        first = false;
+                        sys_txt.append(json_str_or_empty(blk, "text"));
+                    } else if (blk.is_string()) {
+                        if (!first) sys_txt.push_back('\n');
+                        first = false;
+                        sys_txt.append(blk.get_ref<const std::string&>());
+                    }
+                }
+                if (!sys_txt.empty() || !m.contains("output_config")) {
+                    msgs.push_back(ojson{{"role", "system"}, {"content", std::move(sys_txt)}});
+                }
+            } else if (role == "assistant") {
                 std::string texts;
                 std::string thinks;
                 ojson tcalls = ojson::array();
@@ -1386,6 +1424,7 @@ std::pair<ojson, ojson> anthropic_to_openai_messages(const ojson& body) {
                     std::string bt = json_str_or_empty(blk, "type");
                     if (bt == "tool_result") {
                         std::string tuid = json_str_or_empty(blk, "tool_use_id");
+                        const bool is_err = blk.contains("is_error") && blk["is_error"].is_boolean() && blk["is_error"].get<bool>();
                         auto rc_it = blk.find("content");
                         if (rc_it != blk.end() && rc_it->is_array()) {
                             bool rc_has_img = false;
@@ -1394,6 +1433,9 @@ std::pair<ojson, ojson> anthropic_to_openai_messages(const ojson& body) {
                             }
                             if (rc_has_img) {
                                 ojson rc_parts = ojson::array();
+                                if (is_err) {
+                                    rc_parts.push_back(ojson{{"type", "text"}, {"text", "[Tool Error]\n"}});
+                                }
                                 for (const auto& x : *rc_it) {
                                     if (is_image_part(x)) {
                                         rc_parts.push_back(to_openai_image_part(x));
@@ -1418,10 +1460,16 @@ std::pair<ojson, ojson> anthropic_to_openai_messages(const ojson& body) {
                                         rc_str.append(x.get_ref<const std::string&>());
                                     }
                                 }
+                                if (is_err && rc_str.rfind("[Tool Error]", 0) != 0) {
+                                    rc_str = "[Tool Error]\n" + rc_str;
+                                }
                                 msgs.push_back(ojson{{"role", "tool"}, {"tool_call_id", std::move(tuid)}, {"content", std::move(rc_str)}});
                             }
                         } else {
                             std::string rc_str = (rc_it != blk.end()) ? json_stringify_scalar(*rc_it) : "";
+                            if (is_err && rc_str.rfind("[Tool Error]", 0) != 0) {
+                                rc_str = "[Tool Error]\n" + rc_str;
+                            }
                             msgs.push_back(ojson{{"role", "tool"}, {"tool_call_id", std::move(tuid)}, {"content", std::move(rc_str)}});
                         }
                     } else if (bt == "text") {

@@ -355,9 +355,25 @@ std::string json_dump_safe(const ojson& j) {
 
 void add_cors_headers(httplib::Response& res) {
     res.set_header("Access-Control-Allow-Origin", "*");
-    res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.set_header("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS");
     res.set_header("Access-Control-Allow-Headers",
-                   "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, Accept");
+                   "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, "
+                   "anthropic-workspace-id, anthropic-dangerous-direct-browser-access, "
+                   "x-claude-code-session-id, x-claude-code-agent-id, x-claude-code-parent-agent-id, "
+                   "x-claude-code-request-class, x-claude-code-agent-type, x-claude-code-compaction, "
+                   "x-claude-code-context-compacted, x-claude-code-prev-tool-durations, "
+                   "x-claude-code-prompt-id, Accept");
+}
+
+void set_error_retry_headers(httplib::Response& res, int status) {
+    if (status == 429 || status == 500 || status == 502 || status == 503 || status == 504) {
+        res.set_header("x-should-retry", "true");
+        if (status == 429 || status == 503) {
+            res.set_header("retry-after", "2");
+        }
+    } else if (status >= 400 && status < 500) {
+        res.set_header("x-should-retry", "false");
+    }
 }
 
 void send_json(httplib::Response& res, int status, const ojson& obj) {
@@ -369,6 +385,7 @@ void send_json(httplib::Response& res, int status, const ojson& obj) {
 void send_openai_error(httplib::Response& res, int status, const std::string& msg,
                        const std::string& type = "invalid_request_error",
                        const std::string& code = "") {
+    set_error_retry_headers(res, status);
     ojson err = ojson{{"message", msg}, {"type", type}};
     if (!code.empty()) err["code"] = code;
     send_json(res, status, ojson{{"error", std::move(err)}});
@@ -376,7 +393,29 @@ void send_openai_error(httplib::Response& res, int status, const std::string& ms
 
 void send_anthropic_error(httplib::Response& res, int status, const std::string& msg,
                           const std::string& type = "invalid_request_error") {
+    set_error_retry_headers(res, status);
     send_json(res, status, ojson{{"type", "error"}, {"error", ojson{{"type", type}, {"message", msg}}}});
+}
+
+// Extract the first beta token matching prefix from comma-separated anthropic-beta header.
+std::string find_beta_token_with_prefix(const httplib::Request& req, std::string_view prefix) {
+    if (!req.has_header("anthropic-beta")) return "";
+    std::string hdr = req.get_header_value("anthropic-beta");
+    size_t pos = 0;
+    while (pos < hdr.size()) {
+        size_t comma = hdr.find(',', pos);
+        std::string_view tok = (comma == std::string::npos)
+            ? std::string_view(hdr).substr(pos)
+            : std::string_view(hdr).substr(pos, comma - pos);
+        while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.remove_prefix(1);
+        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1);
+        if (tok.size() >= prefix.size() && tok.substr(0, prefix.size()) == prefix) {
+            return std::string(tok);
+        }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return "";
 }
 
 bool sse_write(httplib::DataSink& sink, const std::string& payload) {
@@ -815,12 +854,14 @@ void PicoHttpServer::Impl::handle_openai_chat(PicoHttpServer& self, const httpli
         tracker->record_complete(end_stats, prompt_len, fin, mon_id);
         self.metrics_.log("srv", "info",
                           format_req_log("/v1/chat/completions", false, end_stats, prompt_len, n_imgs, fin, tracker->elapsed_sec()));
+        res.set_header("x-reasoning-included", "1");
         send_json(res, 200, resp);
         return;
     }
 
     // ---- Streaming OpenAI Chat Completions SSE ----
     add_cors_headers(res);
+    res.set_header("x-reasoning-included", "1");
     res.set_header("Cache-Control", "no-cache");
     res.set_header("X-Accel-Buffering", "no");
 
@@ -1282,6 +1323,25 @@ void PicoHttpServer::Impl::handle_anthropic_messages(PicoHttpServer& self, const
         return;
     }
 
+    // Claude Code server-side auto-mode classifier review (dangerous-tool-use-* + safeguards):
+    // Local Qwen4 has no Anthropic server-side safety classifier. Returning a documented 400
+    // naming the beta token lets Claude Code smoothly fall back instead of denying actions
+    // with "no safety verdict".
+    {
+        std::string dtu_beta = find_beta_token_with_prefix(req, "dangerous-tool-use-");
+        bool has_safeguards = body.contains("safeguards") && !body["safeguards"].is_null();
+        if (!dtu_beta.empty() || has_safeguards) {
+            std::string tok = dtu_beta.empty() ? "dangerous-tool-use-2026-09-03" : dtu_beta;
+            self.metrics_.record_non_inference_error("/v1/messages", "unsupported_safeguards");
+            send_anthropic_error(
+                res, 400,
+                "Unexpected value(s) `" + tok + "` for the `anthropic-beta` header; "
+                "server-side `safeguards` classifier is not supported by local model "
+                "(capability_rejected: beta_header:" + tok + ")");
+            return;
+        }
+    }
+
     const bool stream = opt_bool(body, "stream", false);
     const std::string model_name = opt_str(body, "model", self.cfg_.alias);
     const std::string mon_id = self.metrics_.monitor_begin("/v1/messages", model_name, body, stream);
@@ -1292,6 +1352,10 @@ void PicoHttpServer::Impl::handle_anthropic_messages(PicoHttpServer& self, const
         auto [messages, tools] = anthropic_to_openai_messages(body);
         if (body.contains("tool_choice")) {
             std::tie(messages, tools) = apply_tool_choice(messages, tools, body["tool_choice"]);
+        }
+        if (body.contains("output_config") && body["output_config"].is_object() &&
+            body["output_config"].contains("format") && body["output_config"]["format"].is_object()) {
+            messages = apply_response_format(messages, body["output_config"]["format"]);
         }
         rp = render_chat_prompt(self, messages, tools, body);
         if (!rp.images.empty()) {
@@ -1909,12 +1973,14 @@ void PicoHttpServer::Impl::handle_openai_responses(PicoHttpServer& self, const h
         tracker->record_complete(end_stats, prompt_len, eff_fin, mon_id);
         self.metrics_.log("srv", "info",
                           format_req_log("/v1/responses", false, end_stats, prompt_len, n_imgs, status, tracker->elapsed_sec()));
+        res.set_header("x-reasoning-included", "1");
         send_json(res, 200, resp);
         return;
     }
 
     // ---- Streaming OpenAI Responses SSE ----
     add_cors_headers(res);
+    res.set_header("x-reasoning-included", "1");
     res.set_header("Cache-Control", "no-cache");
     res.set_header("X-Accel-Buffering", "no");
 
@@ -3279,11 +3345,26 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
         handle_api_bench(self, req, res);
     });
 
-    // ---- OpenAI Models ----
+    // ---- Claude Code Connection-Warming & Telemetry Probes ----
+    svr.Head("/api/hello", [](const httplib::Request&, httplib::Response& res) {
+        add_cors_headers(res);
+        res.status = 200;
+    });
+    svr.Get("/api/hello", [](const httplib::Request&, httplib::Response& res) {
+        send_json(res, 200, ojson{{"status", "ok"}});
+    });
+    svr.Post("/api/event_logging/batch", [](const httplib::Request&, httplib::Response& res) {
+        add_cors_headers(res);
+        res.status = 200;
+    });
+
+    // ---- OpenAI / Anthropic Models ----
     auto make_model_obj = [&self](const std::string& id) {
         auto info = self.runner_.info();
         return ojson{
             {"id", id},
+            {"display_name", id},
+            {"description", "Qwen4-35B-A3B-NVFP4 on NVIDIA DRIVE Thor (pico-thor-qwen4, 262K ctx, tools, vision, reasoning)"},
             {"object", "model"},
             {"created", 1740000000},
             {"owned_by", "pico-thor-qwen4"},
