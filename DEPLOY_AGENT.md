@@ -6,7 +6,7 @@
 
 ## 0. Choose Deployment Tier
 
-Unless the user explicitly requests `8` slots, default to **`4×262K` (Recommended Production Sweet Spot)** — it delivers high per-slot decode (`~69.6–71.5 tok/s` median, `278.7–285.5 tok/s` aggregate) while keeping generous GPU (`~5.6 GiB` at 42.5G / `11.1 GiB` at 48G) and host RAM (`~11.5+ GiB`) headroom.
+Unless the user explicitly requests `8` slots, default to **`4×262K` (Recommended Production Sweet Spot)** — it delivers `~84–138 tok/s` per slot (`336.7 tok/s` 4× code, `397.4 tok/s` 4× Pi Agent, `555.1 tok/s` 4× JSON) while keeping generous GPU (`~5.6 GiB` at 42.5G / `11.1 GiB` at 48G) and host RAM (`~11.5+ GiB`) headroom.
 
 | Tier | `PICO_MAX_SLOTS` | `PICO_MAX_CONTEXT` | `PICO_HUGEPAGES` (`2 MiB`/page) | GPU Carveout | `PICO_PLE_CACHE_MB` | Expected GPU Free | Expected Host `MemAvailable` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -31,7 +31,7 @@ df -h .
 
 Requirements:
 - **GPU / OS**: NVIDIA DRIVE Thor (`aarch64`, Blackwell `sm_110a`, stock DRIVE OS kernel with `/dev/nvmap` and 64 GiB unified memory).
-- **CUDA 13 / `nvcc` / `g++`**: **NOT required on the host!** Step 2 pulls the self-contained **CUDA 13.2 user-mode compat + `cuBLAS 13.11.0.59` + prebuilt `v0.8.0` `sm_110a` single binary** from GitHub Release `v0.8.0` completely into `./cuda13/` — zero OS flashing, zero kernel/driver changes.
+- **CUDA 13 / `nvcc` / `g++`**: **NOT required on the host!** Step 2 pulls the self-contained **CUDA 13.5.1 user-mode compat (`libcuda 620.81`) + `cuBLAS 13.11.0.59` + prebuilt `v0.9.0` `sm_110a` single binary** from GitHub Release `v0.9.0` completely into `./cuda13/` — zero OS flashing, zero kernel/driver changes.
 - **Python**: **NOT required at runtime!** The `pico-qwen4` binary embeds a pure C++20 SGLang-parity HTTP/SSE server (OpenAI Chat / Completions / Responses, Anthropic Messages, Prometheus `/metrics`, native tokenizer & vision preprocessor) plus the built-in Web UI (`/` and `/api-monitor`).
 - **Disk**: At least **30 GB** free (`~23 GB` target model + `~1.3 GB` DFlash2 + `~1.1 GB` unpacked CUDA 13 runtime).
 
@@ -48,21 +48,21 @@ Requirements:
 
 ---
 
-## 2. Clone Repository & Pull Release `v0.8.0` CUDA 13 Runtime + Prebuilt Binary (Zero Python Runtime Deps)
+## 2. Clone Repository & Pull Release `v0.9.0` CUDA 13.5.1 Runtime + Prebuilt Binary (Zero Python Runtime Deps)
 
 ```bash
 git clone https://github.com/tu95/pico-thor-qwen4.git
 cd pico-thor-qwen4
 
-# Pull self-contained CUDA 13.2 compat + cuBLAS 13.11.0.59 + verified prebuilt v0.8.0 binary
+# Pull self-contained CUDA 13.5.1 compat + cuBLAS 13.11.0.59 + verified prebuilt v0.9.0 binary
 # (automatically verifies SHA256; falls back to python3 if curl/wget are absent)
 ./scripts/setup_cuda13_thor.sh
 ```
 
 Notes:
 - If already cloned, run `git pull --ff-only origin main` before `./scripts/setup_cuda13_thor.sh`.
-- **Optional build from source**: if this machine has `g++` (C++20 + OpenMP) and you want to compile from source, run `./scripts/setup_cuda13_thor.sh --with-toolkit` (pulls an extra `72 MiB` offline `nvcc 13.2` package) and then run `make -j$(nproc)`.
-- **Mirror / Air-gapped car bench**: set `PICO_GH_MIRROR="https://gh-proxy.com/"` if GitHub access is slow, or pre-download the Release `v0.8.0` files (`pico-thor-cuda13-runtime-v0.8.0.tar.gz`, `SHA256SUMS.txt`) and run `./scripts/setup_cuda13_thor.sh --offline-dir /path/to/assets`.
+- **Optional build from source**: if this machine has `g++` (C++20 + OpenMP) and you want to compile from source, run `./scripts/setup_cuda13_thor.sh --with-toolkit` (pulls the offline `nvcc 13.5` package) and then run `make -j$(nproc)`.
+- **Mirror / Air-gapped car bench**: set `PICO_GH_MIRROR="https://gh-proxy.com/"` if GitHub access is slow, or pre-download the Release `v0.9.0` files (`pico-thor-cuda13-runtime-v0.9.0.tar.gz`, `SHA256SUMS.txt`) and run `./scripts/setup_cuda13_thor.sh --offline-dir /path/to/assets`.
 
 ---
 
