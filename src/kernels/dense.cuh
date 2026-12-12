@@ -229,7 +229,7 @@ void bf16_linear_f32out(cublasHandle_t cublas,
                         int M, int N, int K,
                         cudaStream_t stream);
 
-// LM head: [M, 2048] -> [M, 248320] FP32 logits (supports BF16 or FP8 lm_head!).
+// LM head: [M, 2048] -> [M, 248320] FP32 logits (supports BF16, FP8, or NVFP4 lm_head!).
 void lm_head_f32(cublasHandle_t cublas,
                  const DenseMat& lm_head,
                  const __nv_bfloat16* X,    // [M, 2048]
@@ -237,6 +237,48 @@ void lm_head_f32(cublasHandle_t cublas,
                  int M,
                  __nv_bfloat16* dequant_scratch, // >= 16 MiB if FP8 && M > 8
                  cudaStream_t stream);
+
+// Fused Persistent N_TILE=128 LM head + Exact Global Argmax (0 DRAM logits written/read for FP8 M<=64!).
+// aux_scratch: >= 64 KiB temporary (e.g. ws_shared_big_); fallback_logits: [M, V] if non-FP8 or M>64.
+void lm_head_argmax_f32(cublasHandle_t cublas,
+                        const DenseMat& lm_head,
+                        const __nv_bfloat16* X,
+                        int32_t* out_ids,          // [M]
+                        int M,
+                        __nv_bfloat16* fp8_scratch,
+                        void* aux_scratch,
+                        float* fallback_logits,
+                        cudaStream_t stream);
+
+// Fused Persistent N_TILE=128 LM head + Exact Top-16 (0 DRAM logits written/read for DFlash2 FP8 M<=64!).
+// tmp_vals/tmp_ids: >= M * 128 * 16 floats/ints; fallback_logits: [M, V] if non-FP8 or M>64.
+void lm_head_topk16_f32(cublasHandle_t cublas,
+                        const DenseMat& lm_head,
+                        const __nv_bfloat16* X,
+                        int32_t* out_ids,          // [M, 16]
+                        float* out_vals,           // [M, 16]
+                        float* tmp_vals,
+                        int32_t* tmp_ids,
+                        float* fallback_logits,
+                        int M,
+                        __nv_bfloat16* fp8_scratch,
+                        cudaStream_t stream);
+
+// Fused Persistent N_TILE=128 LM head + Exact Top-32 + GPU Stochastic Sampling / Speculative Verify!
+// Used when penalties are inactive and max_top_k <= 32 (eliminates 48 MB DRAM logits + radix stage1!).
+// sample_mode: 0=sample_rows(blk==1), 1=spec_verify_sample(linear blk>1), 2=sample_tree_rows(tree blk>1).
+void lm_head_sample_top32_batch(cublasHandle_t cublas,
+                                const DenseMat& lm_head,
+                                const __nv_bfloat16* X,
+                                const int32_t* verify_ids,
+                                const BatchStepMeta* d_meta,
+                                int32_t* out_ids,
+                                VerifyResult* out_res,
+                                void* scratch_buf,
+                                float* fallback_logits,
+                                int B, int blk, int sample_mode,
+                                __nv_bfloat16* fp8_scratch,
+                                cudaStream_t stream);
 
 // Static-CUDA-Graph-safe GPU presence/frequency/repetition penalties (fast 1-cycle no-op when inactive!).
 void gpu_apply_penalties_batch_f32(float* logits,               // [B * blk, V] FP32 (in-place)

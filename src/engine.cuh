@@ -391,7 +391,7 @@ private:
                                   bool is_tree = false, int tree_N = 0) const;
     void flush_gdn_deferred(SlotState& slot, cudaStream_t stream);
     void forward_target_batch_l0_body(int B, int blk, bool update_state, bool defer_gdn = false, bool is_tree = false);
-    void forward_target_batch_l1_39_body(int B, int blk, bool update_state, bool capture_aux, bool all_greedy, bool defer_gdn = false, bool is_tree = false);
+    void forward_target_batch_l1_39_body(int B, int blk, bool update_state, bool capture_aux, int lm_mode, bool defer_gdn = false, bool is_tree = false);
     struct VarlenPfSpec {
         int                   slot_id = -1;
         int                   tok_off = 0;       // offset in packed [T_tot]
@@ -418,9 +418,9 @@ private:
                                const std::function<void()>& before_ple_cb = nullptr,
                                const std::function<void()>& after_ple_cb = nullptr);
     void launch_target_batch_graph(int B, const int* slot_ids, const int32_t* h_tokens_flat,
-                                   int blk, bool update_state, bool all_greedy);
+                                   int blk, bool update_state, bool all_greedy, bool need_logits = false);
     void launch_target_tree_batch_graph(int B, const int* slot_ids, const int32_t* h_tokens_flat,
-                                        int tree_N, bool all_greedy);
+                                        int tree_N, bool all_greedy, bool need_logits = false);
     void launch_df2_draft_batch_graph(int B, int blk);
     void launch_df2_tree_batch_graph(int B, int tree_N);
     void commit_verify_states_batch_meta(int B, const int* slot_ids, const int* pos_starts,
@@ -483,14 +483,15 @@ private:
     // Unified Split Static CUDA Graphs for B = 1..kMaxSlots across ANY slot permutation!
     // blk_idx: 0->blk=1, 1->blk=4, 2->blk=6, 3->blk=8; draft_idx: 0->blk=4, 1->blk=6, 2->blk=8
     // ui: 0=!update_state, 1=update_state(write S), 2=update_state(defer S writeback, blk=1 only)
+    // lm_mode (gi): 0=stoch(full logits), 1=greedy(fused argmax, 0 logits), 2=greedy(full logits+pen), 3=stoch(fused top32, 0 logits)
     cudaGraphExec_t graph_fwd_l0_[kMaxSlots][4][3]        = {}; // [B-1][blk_idx][ui]
-    cudaGraphExec_t graph_fwd_l1_39_[kMaxSlots][4][3][2]  = {}; // [B-1][blk_idx][ui][all_greedy]
+    cudaGraphExec_t graph_fwd_l1_39_[kMaxSlots][4][3][4]  = {}; // [B-1][blk_idx][ui][lm_mode]
     cudaGraphExec_t graph_df2_batch_[kMaxSlots][3]        = {}; // [B-1][draft_idx]
     cudaGraphExec_t graph_commit_batch_[kMaxSlots][3]     = {}; // [B-1][draft_idx]
 
     // DDTree static CUDA Graphs for B = 1..kMaxSlots, tree_idx in 0..5 -> N in {4, 6, 8, 10, 12, 16} (B*N <= 64)
     cudaGraphExec_t graph_tree_fwd_l0_[kMaxSlots][6]      = {}; // [B-1][tree_idx]
-    cudaGraphExec_t graph_tree_fwd_l1_39_[kMaxSlots][6][2]= {}; // [B-1][tree_idx][all_greedy]
+    cudaGraphExec_t graph_tree_fwd_l1_39_[kMaxSlots][6][4]= {}; // [B-1][tree_idx][lm_mode]
     cudaGraphExec_t graph_tree_df2_[kMaxSlots][6]         = {}; // [B-1][tree_idx]
     cudaGraphExec_t graph_tree_commit_[kMaxSlots][6]      = {}; // [B-1][tree_idx]
     GpuBuf          d_batch_meta_;       // stream_main_ metadata (verify / decode1 / draft)

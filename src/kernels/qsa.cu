@@ -19341,6 +19341,7 @@ k_qsa_attn_t1_mma_split1_batch(const __nv_bfloat16* q_gate,
     qsa_attn_t1_ldm_body<SPLITS>(qg_b, cache, topk_b, split_o_b, split_ml_b, pos0, blockIdx.x, blockIdx.y);
 }
 
+template <int SPLITS = kQsaSplits>
 __global__ void __launch_bounds__(256, 2)
 k_qsa_attn_sharedkv_mma_split1_batch(const __nv_bfloat16* __restrict__ q_gate,
                                      const BatchStepMeta* __restrict__ meta,
@@ -19348,6 +19349,7 @@ k_qsa_attn_sharedkv_mma_split1_batch(const __nv_bfloat16* __restrict__ q_gate,
                                      const uint8_t* __restrict__ union_base,
                                      float* __restrict__ split_o,
                                      float* __restrict__ split_ml,
+                                     __nv_bfloat16* __restrict__ direct_out,
                                      int blk) {
     constexpr int kTile = 32;
     constexpr int kKS   = 264;
@@ -19367,8 +19369,9 @@ k_qsa_attn_sharedkv_mma_split1_batch(const __nv_bfloat16* __restrict__ q_gate,
     const int32_t* union_blocks = reinterpret_cast<const int32_t*>(ub);
     const uint8_t* union_masks  = ub + 16384;
     const int32_t* union_cnt    = reinterpret_cast<const int32_t*>(ub + 16384 + 4096);
-    float* split_o_b  = split_o  + (size_t)b * blk * kQsaQHeads * kQsaSplits * 256;
-    float* split_ml_b = split_ml + (size_t)b * blk * kQsaQHeads * kQsaSplits * 2;
+    float* split_o_b  = split_o  + (size_t)b * blk * kQsaQHeads * SPLITS * 256;
+    float* split_ml_b = split_ml + (size_t)b * blk * kQsaQHeads * SPLITS * 2;
+    __nv_bfloat16* attn_out_b = direct_out ? (direct_out + (size_t)b * blk * kQsaQHeads * 256) : nullptr;
 
     const int U         = *union_cnt;
     const bool is_dense = (U == 0);
@@ -19378,15 +19381,29 @@ k_qsa_attn_sharedkv_mma_split1_batch(const __nv_bfloat16* __restrict__ q_gate,
     const int u4        = U << 2;
     const int n_kv      = is_dense ? (pos0 + blk) : (u4 + n_tail);
 
-    const int chunk = (n_kv + kQsaSplits - 1) / kQsaSplits;
+    const int chunk = (n_kv + SPLITS - 1) / SPLITS;
     const int i_beg = sp * chunk;
     const int i_end = min(n_kv, i_beg + chunk);
 
     if (i_beg >= i_end) {
-        if (wid < blk && lane < 8) {
-            const int th = wid * kQsaQHeads + kvh * 8 + lane;
-            split_ml_b[((size_t)th * kQsaSplits + sp) * 2 + 0] = -FLT_MAX;
-            split_ml_b[((size_t)th * kQsaSplits + sp) * 2 + 1] = 0.0f;
+        if constexpr (SPLITS == 1) {
+            if (wid < blk && attn_out_b) {
+                const int th0 = wid * kQsaQHeads + kvh * 8 + tid * 2 + 0, th1 = th0 + 1;
+                __nv_bfloat16* oa0 = attn_out_b + (size_t)th0 * 256;
+                __nv_bfloat16* oa1 = attn_out_b + (size_t)th1 * 256;
+                const __nv_bfloat16 z_bf = f32_to_bf16(0.0f);
+#pragma unroll
+                for (int dv_t = 0; dv_t < 16; ++dv_t) {
+                    const int dv0 = dv_t * 16 + gid, dv1 = dv0 + 8;
+                    oa0[dv0] = z_bf; oa1[dv0] = z_bf; oa0[dv1] = z_bf; oa1[dv1] = z_bf;
+                }
+            }
+        } else {
+            if (wid < blk && lane < 8) {
+                const int th = wid * kQsaQHeads + kvh * 8 + lane;
+                split_ml_b[((size_t)th * SPLITS + sp) * 2 + 0] = -FLT_MAX;
+                split_ml_b[((size_t)th * SPLITS + sp) * 2 + 1] = 0.0f;
+            }
         }
         return;
     }
@@ -19567,19 +19584,36 @@ k_qsa_attn_sharedkv_mma_split1_batch(const __nv_bfloat16* __restrict__ q_gate,
 
     if (wid < blk) {
         const int th0 = wid * kQsaQHeads + kvh * 8 + tid * 2 + 0, th1 = th0 + 1;
-        float* so0 = split_o_b + ((size_t)th0 * kQsaSplits + sp) * 256;
-        float* so1 = split_o_b + ((size_t)th1 * kQsaSplits + sp) * 256;
+        if constexpr (SPLITS == 1) {
+            const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+            const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+            const __nv_bfloat16* g0 = qg_b + (size_t)th0 * 512 + 256;
+            const __nv_bfloat16* g1 = qg_b + (size_t)th1 * 512 + 256;
+            __nv_bfloat16* oa0 = attn_out_b + (size_t)th0 * 256;
+            __nv_bfloat16* oa1 = attn_out_b + (size_t)th1 * 256;
 #pragma unroll
-        for (int dv_t = 0; dv_t < 16; ++dv_t) {
-            const int dv0 = dv_t * 16 + gid, dv1 = dv0 + 8;
-            so0[dv0] = acc[dv_t][0]; so1[dv0] = acc[dv_t][1];
-            so0[dv1] = acc[dv_t][2]; so1[dv1] = acc[dv_t][3];
-        }
-        if (gid == 0) {
-            split_ml_b[((size_t)th0 * kQsaSplits + sp) * 2 + 0] = m0;
-            split_ml_b[((size_t)th0 * kQsaSplits + sp) * 2 + 1] = l0;
-            split_ml_b[((size_t)th1 * kQsaSplits + sp) * 2 + 0] = m1;
-            split_ml_b[((size_t)th1 * kQsaSplits + sp) * 2 + 1] = l1;
+            for (int dv_t = 0; dv_t < 16; ++dv_t) {
+                const int dv0 = dv_t * 16 + gid, dv1 = dv0 + 8;
+                oa0[dv0] = f32_to_bf16((acc[dv_t][0] * inv0) * sigmoid_f32(bf16_to_f32(g0[dv0])));
+                oa1[dv0] = f32_to_bf16((acc[dv_t][1] * inv1) * sigmoid_f32(bf16_to_f32(g1[dv0])));
+                oa0[dv1] = f32_to_bf16((acc[dv_t][2] * inv0) * sigmoid_f32(bf16_to_f32(g0[dv1])));
+                oa1[dv1] = f32_to_bf16((acc[dv_t][3] * inv1) * sigmoid_f32(bf16_to_f32(g1[dv1])));
+            }
+        } else {
+            float* so0 = split_o_b + ((size_t)th0 * SPLITS + sp) * 256;
+            float* so1 = split_o_b + ((size_t)th1 * SPLITS + sp) * 256;
+#pragma unroll
+            for (int dv_t = 0; dv_t < 16; ++dv_t) {
+                const int dv0 = dv_t * 16 + gid, dv1 = dv0 + 8;
+                so0[dv0] = acc[dv_t][0]; so1[dv0] = acc[dv_t][1];
+                so0[dv1] = acc[dv_t][2]; so1[dv1] = acc[dv_t][3];
+            }
+            if (gid == 0) {
+                split_ml_b[((size_t)th0 * SPLITS + sp) * 2 + 0] = m0;
+                split_ml_b[((size_t)th0 * SPLITS + sp) * 2 + 1] = l0;
+                split_ml_b[((size_t)th1 * SPLITS + sp) * 2 + 0] = m1;
+                split_ml_b[((size_t)th1 * SPLITS + sp) * 2 + 1] = l1;
+            }
         }
     }
 }
@@ -20002,6 +20036,7 @@ __global__ void k_qsa_build_union_tree_batch(const int32_t* __restrict__ topk_gr
     if (threadIdx.x == 0) *union_cnt = U;
 }
 
+template <int SPLITS = kQsaSplits>
 __global__ void __launch_bounds__(256, 2)
 k_qsa_attn_tree_split1_batch(const __nv_bfloat16* __restrict__ q_gate,
                              const BatchStepMeta* __restrict__ meta,
@@ -20009,6 +20044,7 @@ k_qsa_attn_tree_split1_batch(const __nv_bfloat16* __restrict__ q_gate,
                              const uint8_t* __restrict__ union_base,
                              float* __restrict__ split_o,
                              float* __restrict__ split_ml,
+                             __nv_bfloat16* __restrict__ direct_out,
                              int blk) {
     constexpr int kTile = 32;
     constexpr int kKS   = 264;
@@ -20049,23 +20085,38 @@ k_qsa_attn_tree_split1_batch(const __nv_bfloat16* __restrict__ q_gate,
     const uint16_t* union_masks  = reinterpret_cast<const uint16_t*>(ub + 32768);
     const int32_t*  union_cnt    = reinterpret_cast<const int32_t*>(ub + 49152);
     const uint8_t*  tree_grp_sel = ub + 49168;
-    float* split_o_b  = split_o  + (size_t)b * blk * kQsaQHeads * kQsaSplits * 256;
-    float* split_ml_b = split_ml + (size_t)b * blk * kQsaQHeads * kQsaSplits * 2;
+    float* split_o_b  = split_o  + (size_t)b * blk * kQsaQHeads * SPLITS * 256;
+    float* split_ml_b = split_ml + (size_t)b * blk * kQsaQHeads * SPLITS * 2;
+    __nv_bfloat16* attn_out_b = direct_out ? (direct_out + (size_t)b * blk * kQsaQHeads * 256) : nullptr;
 
     const int U         = *union_cnt;
     const bool is_dense = (U == 0);
     const int u4        = U << 2;
     const int n_kv      = is_dense ? (pos0 + blk) : (u4 + n_past_tail + blk);
 
-    const int chunk = (n_kv + kQsaSplits - 1) / kQsaSplits;
+    const int chunk = (n_kv + SPLITS - 1) / SPLITS;
     const int i_beg = sp * chunk;
     const int i_end = min(n_kv, i_beg + chunk);
 
     if (i_beg >= i_end) {
-        if (wid < q_cnt && lane < 8) {
-            const int th = t_me * kQsaQHeads + kvh * 8 + lane;
-            split_ml_b[((size_t)th * kQsaSplits + sp) * 2 + 0] = -FLT_MAX;
-            split_ml_b[((size_t)th * kQsaSplits + sp) * 2 + 1] = 0.0f;
+        if constexpr (SPLITS == 1) {
+            if (wid < q_cnt && attn_out_b) {
+                const int th0 = t_me * kQsaQHeads + kvh * 8 + tid * 2 + 0, th1 = th0 + 1;
+                __nv_bfloat16* oa0 = attn_out_b + (size_t)th0 * 256;
+                __nv_bfloat16* oa1 = attn_out_b + (size_t)th1 * 256;
+                const __nv_bfloat16 z_bf = f32_to_bf16(0.0f);
+#pragma unroll
+                for (int dv_t = 0; dv_t < 16; ++dv_t) {
+                    const int dv0 = dv_t * 16 + gid, dv1 = dv0 + 8;
+                    oa0[dv0] = z_bf; oa1[dv0] = z_bf; oa0[dv1] = z_bf; oa1[dv1] = z_bf;
+                }
+            }
+        } else {
+            if (wid < q_cnt && lane < 8) {
+                const int th = t_me * kQsaQHeads + kvh * 8 + lane;
+                split_ml_b[((size_t)th * SPLITS + sp) * 2 + 0] = -FLT_MAX;
+                split_ml_b[((size_t)th * SPLITS + sp) * 2 + 1] = 0.0f;
+            }
         }
         return;
     }
@@ -20286,19 +20337,36 @@ k_qsa_attn_tree_split1_batch(const __nv_bfloat16* __restrict__ q_gate,
 
     if (wid < q_cnt) {
         const int th0 = t_me * kQsaQHeads + kvh * 8 + tid * 2 + 0, th1 = th0 + 1;
-        float* so0 = split_o_b + ((size_t)th0 * kQsaSplits + sp) * 256;
-        float* so1 = split_o_b + ((size_t)th1 * kQsaSplits + sp) * 256;
+        if constexpr (SPLITS == 1) {
+            const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+            const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+            const __nv_bfloat16* g0 = qg_b + (size_t)th0 * 512 + 256;
+            const __nv_bfloat16* g1 = qg_b + (size_t)th1 * 512 + 256;
+            __nv_bfloat16* oa0 = attn_out_b + (size_t)th0 * 256;
+            __nv_bfloat16* oa1 = attn_out_b + (size_t)th1 * 256;
 #pragma unroll
-        for (int dv_t = 0; dv_t < 16; ++dv_t) {
-            const int dv0 = dv_t * 16 + gid, dv1 = dv0 + 8;
-            so0[dv0] = acc[dv_t][0]; so1[dv0] = acc[dv_t][1];
-            so0[dv1] = acc[dv_t][2]; so1[dv1] = acc[dv_t][3];
-        }
-        if (gid == 0) {
-            split_ml_b[((size_t)th0 * kQsaSplits + sp) * 2 + 0] = m0;
-            split_ml_b[((size_t)th0 * kQsaSplits + sp) * 2 + 1] = l0;
-            split_ml_b[((size_t)th1 * kQsaSplits + sp) * 2 + 0] = m1;
-            split_ml_b[((size_t)th1 * kQsaSplits + sp) * 2 + 1] = l1;
+            for (int dv_t = 0; dv_t < 16; ++dv_t) {
+                const int dv0 = dv_t * 16 + gid, dv1 = dv0 + 8;
+                oa0[dv0] = f32_to_bf16((acc[dv_t][0] * inv0) * sigmoid_f32(bf16_to_f32(g0[dv0])));
+                oa1[dv0] = f32_to_bf16((acc[dv_t][1] * inv1) * sigmoid_f32(bf16_to_f32(g1[dv0])));
+                oa0[dv1] = f32_to_bf16((acc[dv_t][2] * inv0) * sigmoid_f32(bf16_to_f32(g0[dv1])));
+                oa1[dv1] = f32_to_bf16((acc[dv_t][3] * inv1) * sigmoid_f32(bf16_to_f32(g1[dv1])));
+            }
+        } else {
+            float* so0 = split_o_b + ((size_t)th0 * SPLITS + sp) * 256;
+            float* so1 = split_o_b + ((size_t)th1 * SPLITS + sp) * 256;
+#pragma unroll
+            for (int dv_t = 0; dv_t < 16; ++dv_t) {
+                const int dv0 = dv_t * 16 + gid, dv1 = dv0 + 8;
+                so0[dv0] = acc[dv_t][0]; so1[dv0] = acc[dv_t][1];
+                so0[dv1] = acc[dv_t][2]; so1[dv1] = acc[dv_t][3];
+            }
+            if (gid == 0) {
+                split_ml_b[((size_t)th0 * SPLITS + sp) * 2 + 0] = m0;
+                split_ml_b[((size_t)th0 * SPLITS + sp) * 2 + 1] = l0;
+                split_ml_b[((size_t)th1 * SPLITS + sp) * 2 + 0] = m1;
+                split_ml_b[((size_t)th1 * SPLITS + sp) * 2 + 1] = l1;
+            }
         }
     }
 }
@@ -20742,10 +20810,11 @@ void qsa_forward_batch_meta(cublasHandle_t cublas,
     if (T_tot <= 0) return;
     qsa_register_pdl();
 
-    static int sp_qb4 = 0;
+    static int sp_qb4 = 0, sp_qb6 = 0;
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-    const bool do_sp = subprof_enabled() && (B == 4 && blk == 1) &&
-                       (cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone) && (++sp_qb4 == 5);
+    const bool do_sp = subprof_enabled() &&
+                       (cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone) &&
+                       (((B == 4 && blk == 1) && (++sp_qb4 == 5)) || ((B == 6 && blk == 8) && (++sp_qb6 == 5)));
     cudaEvent_t e0, e1; float dt = 0;
     double t_in=0, t_prep=0, t_idx=0, t_attn=0, t_out=0;
     auto m0 = [&]() { if (do_sp) cudaEventRecord(e0, stream); };
@@ -20771,7 +20840,12 @@ void qsa_forward_batch_meta(cublasHandle_t cublas,
         static bool tree_attr_set = false;
         if (!tree_attr_set) {
             CUDA_CHECK(cudaFuncSetAttribute(k_qsa_build_union_tree_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kTreeBuildSmem));
-            CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tree_split1_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+            CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tree_split1_batch<1>,  cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+            CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tree_split1_batch<2>,  cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+            CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tree_split1_batch<3>,  cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+            CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tree_split1_batch<4>,  cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+            CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tree_split1_batch<7>,  cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+            CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tree_split1_batch<14>, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
             tree_attr_set = true;
         }
         k_qsa_prep_tree_batch<<<dim3(blk * (kQsaQHeads + kQsaKVHeads + kIdxQHeads) + blk, B), 256, 0, stream>>>(
@@ -20790,11 +20864,31 @@ void qsa_forward_batch_meta(cublasHandle_t cublas,
         k_qsa_build_union_tree_batch<<<B, 512, kTreeBuildSmem, stream>>>(
             scratch_topk_groups, static_cast<uint8_t*>(scratch_idx_buf), d_meta, blk);
         const int n_qblk = (blk + 7) / 8;
-        k_qsa_attn_tree_split1_batch<<<dim3(kQsaSplits, kQsaKVHeads * n_qblk, B), 256, kAttnSmem, stream>>>(
-            scratch_qgate, d_meta, qsa_layer_idx, static_cast<const uint8_t*>(scratch_idx_buf),
-            scratch_split_o, scratch_split_ml, blk);
-        k_qsa_attn_split2<<<T_tot * kQsaQHeads, 256, 0, stream>>>(
-            scratch_qgate, scratch_split_o, scratch_split_ml, scratch_attn_out);
+        static const int ver_sp_env = []() {
+            const char* e = std::getenv("PICO_QSA_VER_SPLITS");
+            return e ? std::atoi(e) : 0;
+        }();
+        const int sp_tr = (ver_sp_env == 1 || ver_sp_env == 2 || ver_sp_env == 3 || ver_sp_env == 4 || ver_sp_env == 7 || ver_sp_env == 14)
+                        ? ver_sp_env
+                        : 7;
+        auto go_tr = [&](auto tag) {
+            constexpr int S = decltype(tag)::value;
+            k_qsa_attn_tree_split1_batch<S><<<dim3(S, kQsaKVHeads * n_qblk, B), 256, kAttnSmem, stream>>>(
+                scratch_qgate, d_meta, qsa_layer_idx, static_cast<const uint8_t*>(scratch_idx_buf),
+                scratch_split_o, scratch_split_ml, scratch_attn_out, blk);
+            if constexpr (S > 1) {
+                k_qsa_attn_split2<S><<<T_tot * kQsaQHeads, 256, 0, stream>>>(
+                    scratch_qgate, scratch_split_o, scratch_split_ml, scratch_attn_out);
+            }
+        };
+        switch (sp_tr) {
+            case 1:  go_tr(std::integral_constant<int, 1>{});  break;
+            case 2:  go_tr(std::integral_constant<int, 2>{});  break;
+            case 3:  go_tr(std::integral_constant<int, 3>{});  break;
+            case 4:  go_tr(std::integral_constant<int, 4>{});  break;
+            case 7:  go_tr(std::integral_constant<int, 7>{});  break;
+            default: go_tr(std::integral_constant<int, 14>{}); break;
+        }
         dense_linear(cublas, w.o_proj, scratch_attn_out, out, T_tot, fp8_scratch, stream, false);
         return;
     }
@@ -20883,9 +20977,15 @@ void qsa_forward_batch_meta(cublasHandle_t cublas,
         static bool batch_attr_set = false;
         if (!batch_attr_set) {
             CUDA_CHECK(cudaFuncSetAttribute(k_qsa_build_union_smallt_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kBuildSmem));
-            CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_sharedkv_mma_split1_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+            CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_sharedkv_mma_split1_batch<1>,  cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+            CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_sharedkv_mma_split1_batch<2>,  cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+            CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_sharedkv_mma_split1_batch<3>,  cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+            CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_sharedkv_mma_split1_batch<4>,  cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+            CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_sharedkv_mma_split1_batch<7>,  cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+            CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_sharedkv_mma_split1_batch<14>, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
             batch_attr_set = true;
         }
+        m0();
         k_qsa_idx_score_smallt_mma_batch<<<dim3(56, B), 128, 0, stream>>>(
             scratch_iqk, d_meta, qsa_layer_idx, static_cast<float*>(scratch_idx_buf), blk);
         if (dec_idx_v2) {
@@ -20897,11 +20997,34 @@ void qsa_forward_batch_meta(cublasHandle_t cublas,
         }
         k_qsa_build_union_smallt_batch<<<B, 512, kBuildSmem, stream>>>(
             scratch_topk_groups, static_cast<uint8_t*>(scratch_idx_buf), d_meta, blk);
-        k_qsa_attn_sharedkv_mma_split1_batch<<<dim3(kQsaSplits, kQsaKVHeads, B), 256, kAttnSmem, stream>>>(
-            scratch_qgate, d_meta, qsa_layer_idx, static_cast<const uint8_t*>(scratch_idx_buf),
-            scratch_split_o, scratch_split_ml, blk);
-        k_qsa_attn_split2<<<T_tot * kQsaQHeads, 256, 0, stream>>>(
-            scratch_qgate, scratch_split_o, scratch_split_ml, scratch_attn_out);
+        m1(t_idx);
+        m0();
+        static const int ver_sp_env = []() {
+            const char* e = std::getenv("PICO_QSA_VER_SPLITS");
+            return e ? std::atoi(e) : 0;
+        }();
+        const int sp_ver = (ver_sp_env == 1 || ver_sp_env == 2 || ver_sp_env == 3 || ver_sp_env == 4 || ver_sp_env == 7 || ver_sp_env == 14)
+                         ? ver_sp_env
+                         : 7;
+        auto go_ver = [&](auto tag) {
+            constexpr int S = decltype(tag)::value;
+            k_qsa_attn_sharedkv_mma_split1_batch<S><<<dim3(S, kQsaKVHeads, B), 256, kAttnSmem, stream>>>(
+                scratch_qgate, d_meta, qsa_layer_idx, static_cast<const uint8_t*>(scratch_idx_buf),
+                scratch_split_o, scratch_split_ml, scratch_attn_out, blk);
+            if constexpr (S > 1) {
+                k_qsa_attn_split2<S><<<T_tot * kQsaQHeads, 256, 0, stream>>>(
+                    scratch_qgate, scratch_split_o, scratch_split_ml, scratch_attn_out);
+            }
+        };
+        switch (sp_ver) {
+            case 1:  go_ver(std::integral_constant<int, 1>{});  break;
+            case 2:  go_ver(std::integral_constant<int, 2>{});  break;
+            case 3:  go_ver(std::integral_constant<int, 3>{});  break;
+            case 4:  go_ver(std::integral_constant<int, 4>{});  break;
+            case 7:  go_ver(std::integral_constant<int, 7>{});  break;
+            default: go_ver(std::integral_constant<int, 14>{}); break;
+        }
+        m1(t_attn);
     }
 
     // 3) Shared batched output projection
@@ -20909,8 +21032,8 @@ void qsa_forward_batch_meta(cublasHandle_t cublas,
     dense_linear(cublas, w.o_proj, scratch_attn_out, out, T_tot, fp8_scratch, stream, false);
     m1(t_out);
     if (do_sp) {
-        fprintf(stderr, "[subprof QSA_B4T1 x10] total=%.2fms | qkv_iqk=%.2f prep=%.2f idx=%.2f attn=%.2f out=%.2f\n",
-                10*(t_in+t_prep+t_idx+t_attn+t_out), 10*t_in, 10*t_prep, 10*t_idx, 10*t_attn, 10*t_out);
+        fprintf(stderr, "[subprof QSA_B%dT%d x10] total=%.2fms | qkv_iqk=%.2f prep=%.2f idx=%.2f attn=%.2f out=%.2f\n",
+                B, blk, 10*(t_in+t_prep+t_idx+t_attn+t_out), 10*t_in, 10*t_prep, 10*t_idx, 10*t_attn, 10*t_out);
         cudaEventDestroy(e0); cudaEventDestroy(e1);
     }
 }
@@ -21074,9 +21197,9 @@ void qsa_test_tree_vs_linear_compare(const __nv_bfloat16* qg_in,
     constexpr int kTreeBuildSmem = kTreeUnionHash  * (int)(sizeof(int32_t) + sizeof(uint32_t));
     constexpr int kAttnSmem      = (8 * 8 * 264 + 32 * 264 + 256 * 34 + 8 * 8 * 34) * (int)sizeof(__half);
     CUDA_CHECK(cudaFuncSetAttribute(k_qsa_build_union_smallt_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kBuildSmem));
-    CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_sharedkv_mma_split1_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_sharedkv_mma_split1_batch<kQsaSplits>, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
     CUDA_CHECK(cudaFuncSetAttribute(k_qsa_build_union_tree_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kTreeBuildSmem));
-    CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tree_split1_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tree_split1_batch<kQsaSplits>, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
 
     k_qsa_prep_fused_smallt_batch<<<dim3(blk * (kQsaQHeads + kQsaKVHeads + kIdxQHeads) + 1, 1), 256, 0, stream>>>(
         qg_a, k_in, v_in, iqk_a, w_qnorm, w_knorm, w_iqnorm, w_iknorm, d_meta_lin, 0, blk, true);
@@ -21086,9 +21209,9 @@ void qsa_test_tree_vs_linear_compare(const __nv_bfloat16* qg_in,
         static_cast<const float*>(scratch_idx), topk_lin, d_meta_lin, blk);
     k_qsa_build_union_smallt_batch<<<1, 512, kBuildSmem, stream>>>(
         topk_lin, static_cast<uint8_t*>(scratch_idx), d_meta_lin, blk);
-    k_qsa_attn_sharedkv_mma_split1_batch<<<dim3(kQsaSplits, kQsaKVHeads, 1), 256, kAttnSmem, stream>>>(
-        qg_a, d_meta_lin, 0, static_cast<const uint8_t*>(scratch_idx), split_o, split_ml, blk);
-    k_qsa_attn_split2<<<blk * kQsaQHeads, 256, 0, stream>>>(qg_a, split_o, split_ml, out_lin);
+    k_qsa_attn_sharedkv_mma_split1_batch<kQsaSplits><<<dim3(kQsaSplits, kQsaKVHeads, 1), 256, kAttnSmem, stream>>>(
+        qg_a, d_meta_lin, 0, static_cast<const uint8_t*>(scratch_idx), split_o, split_ml, nullptr, blk);
+    k_qsa_attn_split2<kQsaSplits><<<blk * kQsaQHeads, 256, 0, stream>>>(qg_a, split_o, split_ml, out_lin);
 
     // 2) DDTree path
     k_qsa_prep_tree_batch<<<dim3(blk * (kQsaQHeads + kQsaKVHeads + kIdxQHeads) + blk, 1), 256, 0, stream>>>(
@@ -21105,9 +21228,9 @@ void qsa_test_tree_vs_linear_compare(const __nv_bfloat16* qg_in,
     k_qsa_build_union_tree_batch<<<1, 512, kTreeBuildSmem, stream>>>(
         topk_tree, static_cast<uint8_t*>(scratch_idx), d_meta_tree, blk);
     const int n_qblk = (blk + 7) / 8;
-    k_qsa_attn_tree_split1_batch<<<dim3(kQsaSplits, kQsaKVHeads * n_qblk, 1), 256, kAttnSmem, stream>>>(
-        qg_b, d_meta_tree, 0, static_cast<const uint8_t*>(scratch_idx), split_o, split_ml, blk);
-    k_qsa_attn_split2<<<blk * kQsaQHeads, 256, 0, stream>>>(qg_b, split_o, split_ml, out_tree);
+    k_qsa_attn_tree_split1_batch<kQsaSplits><<<dim3(kQsaSplits, kQsaKVHeads * n_qblk, 1), 256, kAttnSmem, stream>>>(
+        qg_b, d_meta_tree, 0, static_cast<const uint8_t*>(scratch_idx), split_o, split_ml, nullptr, blk);
+    k_qsa_attn_split2<kQsaSplits><<<blk * kQsaQHeads, 256, 0, stream>>>(qg_b, split_o, split_ml, out_tree);
 
     CUDA_CHECK(cudaStreamSynchronize(stream));
     cudaFree(qg_a); cudaFree(iqk_a); cudaFree(qg_b); cudaFree(iqk_b);
@@ -21140,7 +21263,7 @@ void qsa_test_tree_only_run(const __nv_bfloat16* qg_in,
     constexpr int kTreeBuildSmem = kTreeUnionHash * (int)(sizeof(int32_t) + sizeof(uint32_t));
     constexpr int kAttnSmem      = (8 * 8 * 264 + 32 * 264 + 256 * 34 + 8 * 8 * 34) * (int)sizeof(__half);
     CUDA_CHECK(cudaFuncSetAttribute(k_qsa_build_union_tree_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kTreeBuildSmem));
-    CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tree_split1_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tree_split1_batch<kQsaSplits>, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
 
     k_qsa_prep_tree_batch<<<dim3(blk * (kQsaQHeads + kQsaKVHeads + kIdxQHeads) + blk, 1), 256, 0, stream>>>(
         qg_b, k_in, v_in, iqk_b, w_qnorm, w_knorm, w_iqnorm, w_iknorm, d_meta_tree, 0, blk);
@@ -21156,9 +21279,9 @@ void qsa_test_tree_only_run(const __nv_bfloat16* qg_in,
     k_qsa_build_union_tree_batch<<<1, 512, kTreeBuildSmem, stream>>>(
         topk_tree, static_cast<uint8_t*>(scratch_idx), d_meta_tree, blk);
     const int n_qblk = (blk + 7) / 8;
-    k_qsa_attn_tree_split1_batch<<<dim3(kQsaSplits, kQsaKVHeads * n_qblk, 1), 256, kAttnSmem, stream>>>(
-        qg_b, d_meta_tree, 0, static_cast<const uint8_t*>(scratch_idx), split_o, split_ml, blk);
-    k_qsa_attn_split2<<<blk * kQsaQHeads, 256, 0, stream>>>(qg_b, split_o, split_ml, out_tree);
+    k_qsa_attn_tree_split1_batch<kQsaSplits><<<dim3(kQsaSplits, kQsaKVHeads * n_qblk, 1), 256, kAttnSmem, stream>>>(
+        qg_b, d_meta_tree, 0, static_cast<const uint8_t*>(scratch_idx), split_o, split_ml, nullptr, blk);
+    k_qsa_attn_split2<kQsaSplits><<<blk * kQsaQHeads, 256, 0, stream>>>(qg_b, split_o, split_ml, out_tree);
 
     CUDA_CHECK(cudaStreamSynchronize(stream));
     cudaFree(qg_b);
@@ -21192,7 +21315,7 @@ void qsa_test_linear_only_run(const __nv_bfloat16* qg_in,
     constexpr int kBuildSmem = kSmallUnionHash * (int)(sizeof(int32_t) + sizeof(uint32_t));
     constexpr int kAttnSmem  = (8 * 8 * 264 + 32 * 264 + 256 * 34 + 8 * 8 * 34) * (int)sizeof(__half);
     CUDA_CHECK(cudaFuncSetAttribute(k_qsa_build_union_smallt_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kBuildSmem));
-    CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_sharedkv_mma_split1_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_sharedkv_mma_split1_batch<kQsaSplits>, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
 
     k_qsa_prep_fused_smallt_batch<<<dim3(blk * (kQsaQHeads + kQsaKVHeads + kIdxQHeads) + 1, 1), 256, 0, stream>>>(
         qg_a, k_in, v_in, iqk_a, w_qnorm, w_knorm, w_iqnorm, w_iknorm, d_meta_lin, 0, blk, true);
@@ -21202,9 +21325,9 @@ void qsa_test_linear_only_run(const __nv_bfloat16* qg_in,
         static_cast<const float*>(scratch_idx), topk_lin, d_meta_lin, blk);
     k_qsa_build_union_smallt_batch<<<1, 512, kBuildSmem, stream>>>(
         topk_lin, static_cast<uint8_t*>(scratch_idx), d_meta_lin, blk);
-    k_qsa_attn_sharedkv_mma_split1_batch<<<dim3(kQsaSplits, kQsaKVHeads, 1), 256, kAttnSmem, stream>>>(
-        qg_a, d_meta_lin, 0, static_cast<const uint8_t*>(scratch_idx), split_o, split_ml, blk);
-    k_qsa_attn_split2<<<blk * kQsaQHeads, 256, 0, stream>>>(qg_a, split_o, split_ml, out_lin);
+    k_qsa_attn_sharedkv_mma_split1_batch<kQsaSplits><<<dim3(kQsaSplits, kQsaKVHeads, 1), 256, kAttnSmem, stream>>>(
+        qg_a, d_meta_lin, 0, static_cast<const uint8_t*>(scratch_idx), split_o, split_ml, nullptr, blk);
+    k_qsa_attn_split2<kQsaSplits><<<blk * kQsaQHeads, 256, 0, stream>>>(qg_a, split_o, split_ml, out_lin);
 
     CUDA_CHECK(cudaStreamSynchronize(stream));
     cudaFree(qg_a);
@@ -21644,16 +21767,16 @@ void qsa_forward_varlen(cublasHandle_t cublas,
             static bool tree_attr_set = false;
             if (!tree_attr_set) {
                 CUDA_CHECK(cudaFuncSetAttribute(k_qsa_build_union_tree_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kTreeBuildSmem));
-                CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tree_split1_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+                CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tree_split1_batch<7>, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
                 tree_attr_set = true;
             }
             k_qsa_build_union_tree_batch<<<B_dec, 512, kTreeBuildSmem, stream>>>(
                 scratch_topk_groups, static_cast<uint8_t*>(scratch_idx_buf), d_dec_meta, blk_dec);
             const int n_qblk = (blk_dec + 7) / 8;
-            k_qsa_attn_tree_split1_batch<<<dim3(kQsaSplits, kQsaKVHeads * n_qblk, B_dec), 256, kAttnSmem, stream>>>(
+            k_qsa_attn_tree_split1_batch<7><<<dim3(7, kQsaKVHeads * n_qblk, B_dec), 256, kAttnSmem, stream>>>(
                 scratch_qgate, d_dec_meta, qsa_layer_idx, static_cast<const uint8_t*>(scratch_idx_buf),
-                scratch_split_o, scratch_split_ml, blk_dec);
-            k_qsa_attn_split2<<<T_dec * kQsaQHeads, 256, 0, stream>>>(
+                scratch_split_o, scratch_split_ml, nullptr, blk_dec);
+            k_qsa_attn_split2<7><<<T_dec * kQsaQHeads, 256, 0, stream>>>(
                 scratch_qgate, scratch_split_o, scratch_split_ml, scratch_attn_out);
         } else if (blk_dec == 1) {
             static const int use_2w = []() { const char* e = std::getenv("PICO_QSA_2W"); return e ? std::atoi(e) : 1; }();
@@ -21689,15 +21812,15 @@ void qsa_forward_varlen(cublasHandle_t cublas,
             static bool batch_attr_set = false;
             if (!batch_attr_set) {
                 CUDA_CHECK(cudaFuncSetAttribute(k_qsa_build_union_smallt_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kBuildSmem));
-                CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_sharedkv_mma_split1_batch, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+                CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_sharedkv_mma_split1_batch<7>, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
                 batch_attr_set = true;
             }
             k_qsa_build_union_smallt_batch<<<B_dec, 512, kBuildSmem, stream>>>(
                 scratch_topk_groups, static_cast<uint8_t*>(scratch_idx_buf), d_dec_meta, blk_dec);
-            k_qsa_attn_sharedkv_mma_split1_batch<<<dim3(kQsaSplits, kQsaKVHeads, B_dec), 256, kAttnSmem, stream>>>(
+            k_qsa_attn_sharedkv_mma_split1_batch<7><<<dim3(7, kQsaKVHeads, B_dec), 256, kAttnSmem, stream>>>(
                 scratch_qgate, d_dec_meta, qsa_layer_idx, static_cast<const uint8_t*>(scratch_idx_buf),
-                scratch_split_o, scratch_split_ml, blk_dec);
-            k_qsa_attn_split2<<<T_dec * kQsaQHeads, 256, 0, stream>>>(
+                scratch_split_o, scratch_split_ml, nullptr, blk_dec);
+            k_qsa_attn_split2<7><<<T_dec * kQsaQHeads, 256, 0, stream>>>(
                 scratch_qgate, scratch_split_o, scratch_split_ml, scratch_attn_out);
         }
     }
