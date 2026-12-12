@@ -673,7 +673,7 @@ void ple_forward_batch(cublasHandle_t cublas,
                        cudaStream_t stream) {
     const int T_tot = B * blk;
     if (T_tot <= 0) return;
-    if (!dense_linear_2way_smallm(ple.key_proj, scratch_key, ple.value_proj, scratch_val, ple_emb, T_tot, stream)) {
+    if (!dense_linear_2way_smallm(ple.key_proj, scratch_key, ple.value_proj, scratch_val, ple_emb, T_tot, stream, fp8_scratch)) {
         dense_linear(cublas, ple.key_proj,   ple_emb, scratch_key, T_tot, fp8_scratch, stream, false);
         dense_linear(cublas, ple.value_proj, ple_emb, scratch_val, T_tot, fp8_scratch, stream, false);
     }
@@ -714,7 +714,7 @@ void ple_forward_batch_meta(cublasHandle_t cublas,
         return true;
     }();
     (void)ple_pdl_reg;
-    if (!dense_linear_2way_smallm(ple.key_proj, scratch_key, ple.value_proj, scratch_val, ple_emb, T_tot, stream)) {
+    if (!dense_linear_2way_smallm(ple.key_proj, scratch_key, ple.value_proj, scratch_val, ple_emb, T_tot, stream, fp8_scratch)) {
         dense_linear(cublas, ple.key_proj,   ple_emb, scratch_key, T_tot, fp8_scratch, stream, false);
         dense_linear(cublas, ple.value_proj, ple_emb, scratch_val, T_tot, fp8_scratch, stream, false);
     }
@@ -781,7 +781,7 @@ void ple_forward_varlen(cublasHandle_t cublas,
     if (T_tot <= 0) return;
 
     // 1) Shared key_proj + value_proj across all packed tokens (1x weight read!)
-    if (!dense_linear_2way_smallm(ple.key_proj, scratch_key, ple.value_proj, scratch_val, ple_emb, T_tot, stream)) {
+    if (!dense_linear_2way_smallm(ple.key_proj, scratch_key, ple.value_proj, scratch_val, ple_emb, T_tot, stream, fp8_scratch)) {
         Fp8QuantAct qx{};
         if (T_tot >= 64 && ple.key_proj.dtype == DenseDType::FP8 && ple.value_proj.dtype == DenseDType::FP8 &&
             dense_quantize_x_fp8(ple_emb, T_tot, kPleEmbedDim, fp8_scratch, qx, stream)) {

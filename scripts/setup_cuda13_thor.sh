@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Self-contained CUDA 13.2 user-mode compat + cuBLAS 13.11.0.59 + prebuilt sm_110a binary
+# Self-contained CUDA 13.5.1 user-mode compat (libcuda 620.81) + cuBLAS 13.11.0.59 + prebuilt sm_110a binary
 # installer for NVIDIA DRIVE Thor (aarch64).
 #
 # Runs completely in user space inside <repo>/cuda13/ — zero OS / kernel / system-driver changes.
@@ -9,7 +9,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="${PICO_GH_REPO:-tu95/pico-thor-qwen4}"
-VERSION="${PICO_RELEASE_TAG:-v0.8.0}"
+VERSION="${PICO_RELEASE_TAG:-v0.9.0}"
 MIRROR="${PICO_GH_MIRROR:-}"
 WITH_TOOLKIT=0
 KEEP_BINARY=0
@@ -20,13 +20,13 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [options]
 
-Download and install the self-contained CUDA 13.2 compat + cuBLAS 13.11.0.59 runtime
+Download and install the self-contained CUDA 13.5.1 compat + cuBLAS 13.11.0.59 runtime
 and prebuilt pico-qwen4 binary from GitHub Release into:
   ${ROOT_DIR}/cuda13/
   ${ROOT_DIR}/build/pico-qwen4
 
 Options:
-  --with-toolkit       Also install the optional offline nvcc 13.2 compiler toolkit
+  --with-toolkit       Also install the optional offline nvcc 13.5 compiler toolkit
                        (for rebuilding from source via 'make -j\$(nproc)' on CUDA 12.x Thor)
   --version <tag>      Release tag to download (default: ${VERSION})
   --offline-dir <dir>  Install from local tarballs + SHA256SUMS.txt (no internet required)
@@ -36,7 +36,7 @@ Options:
 
 Environment overrides:
   PICO_GH_REPO         GitHub repository (default: tu95/pico-thor-qwen4)
-  PICO_RELEASE_TAG     Release tag (default: v0.8.0)
+  PICO_RELEASE_TAG     Release tag (default: v0.9.0)
   PICO_GH_MIRROR       Optional URL prefix (e.g. https://gh-proxy.com/)
 EOF
 }
@@ -59,7 +59,7 @@ if [[ "$ARCH" != "aarch64" ]]; then
 fi
 
 RUNTIME_TAR="pico-thor-cuda13-runtime-${VERSION}.tar.gz"
-NVCC_TAR="pico-thor-cuda132-nvcc-${VERSION}.tar.gz"
+NVCC_TAR="pico-thor-cuda135-nvcc-${VERSION}.tar.gz"
 SUMS_FILE="SHA256SUMS.txt"
 
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
@@ -179,7 +179,7 @@ mkdir -p "$EXTRACT_DIR"
 tar -xzf "$TMP_DIR/$RUNTIME_TAR" -C "$EXTRACT_DIR"
 
 if [[ "$WITH_TOOLKIT" -eq 1 ]]; then
-    echo "[setup_cuda13_thor] Extracting optional nvcc 13.2 compiler toolkit ..."
+    echo "[setup_cuda13_thor] Extracting optional nvcc 13.5 compiler toolkit ..."
     tar -xzf "$TMP_DIR/$NVCC_TAR" -C "$EXTRACT_DIR"
 fi
 

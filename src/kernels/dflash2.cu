@@ -1361,7 +1361,7 @@ void dflash2_materialize_ctx_kv_batch(cublasHandle_t cublas,
     const size_t layer_stride = (size_t)kDfRingCap * kDfKVHeads * kDfHeadDim;
     for (int l = 0; l < kDfLayers; ++l) {
         const DFlash2LayerWeights& dl = df.layers[l];
-        if (!dense_linear_2way_smallm(dl.k_proj, ws.ctx_k, dl.v_proj, ws.ctx_v, ws.ctx_proj, total_tok, stream)) {
+        if (!dense_linear_2way_smallm(dl.k_proj, ws.ctx_k, dl.v_proj, ws.ctx_v, ws.ctx_proj, total_tok, stream, fp8_scratch)) {
             dense_linear(cublas, dl.k_proj, ws.ctx_proj, ws.ctx_k, total_tok, fp8_scratch, stream, false);
             dense_linear(cublas, dl.v_proj, ws.ctx_proj, ws.ctx_v, total_tok, fp8_scratch, stream, false);
         }
@@ -1414,7 +1414,7 @@ void dflash2_draft_block(cublasHandle_t cublas,
         k_df_grouped_conv_u4<<<kDfBlock, 256, 0, stream>>>(ws.normed, ws.conv_coeff, dl.attn_conv_base, ws.conv_in, 0);
 
         if (!dense_linear_3way_smallm(dl.q_proj, ws.q_buf, dl.k_proj, ws.k_buf, dl.v_proj, ws.v_buf,
-                                      ws.conv_in, kDfBlock, stream)) {
+                                      ws.conv_in, kDfBlock, stream, fp8_scratch)) {
             dense_linear(cublas, dl.q_proj, ws.conv_in, ws.q_buf, kDfBlock, fp8_scratch, stream, false);
             dense_linear(cublas, dl.k_proj, ws.conv_in, ws.k_buf, kDfBlock, fp8_scratch, stream, false);
             dense_linear(cublas, dl.v_proj, ws.conv_in, ws.v_buf, kDfBlock, fp8_scratch, stream, false);
@@ -1440,7 +1440,7 @@ void dflash2_draft_block(cublasHandle_t cublas,
         bf16_linear(cublas, dl.mlp_conv_proj, ws.normed, ws.conv_coeff, kDfBlock, kDfConvProjDim, kHidden, stream, false);
         k_df_grouped_conv_u4<<<kDfBlock, 256, 0, stream>>>(ws.normed, ws.conv_coeff, dl.mlp_conv_base, ws.conv_in, 0);
 
-        if (!dense_linear_silu_gate_up_smallm(dl.gate_proj, dl.up_proj, ws.conv_in, ws.mlp_gate, kDfBlock, stream)) {
+        if (!dense_linear_silu_gate_up_smallm(dl.gate_proj, dl.up_proj, ws.conv_in, ws.mlp_gate, kDfBlock, stream, fp8_scratch)) {
             dense_linear(cublas, dl.gate_proj, ws.conv_in, ws.mlp_gate, kDfBlock, fp8_scratch, stream, false);
             dense_linear(cublas, dl.up_proj,   ws.conv_in, ws.mlp_up,   kDfBlock, fp8_scratch, stream, false);
             int n_mlp_u4 = (kDfBlock * kDfFF) >> 3;
@@ -1514,7 +1514,7 @@ void dflash2_draft_batch(cublasHandle_t cublas,
         k_df_grouped_conv_u4<<<T_tot, 256, 0, stream>>>(ws.normed, ws.conv_coeff, dl.attn_conv_base, ws.conv_in, 0);
 
         if (!dense_linear_3way_smallm(dl.q_proj, ws.q_buf, dl.k_proj, ws.k_buf, dl.v_proj, ws.v_buf,
-                                      ws.conv_in, T_tot, stream)) {
+                                      ws.conv_in, T_tot, stream, fp8_scratch)) {
             dense_linear(cublas, dl.q_proj, ws.conv_in, ws.q_buf, T_tot, fp8_scratch, stream, false);
             dense_linear(cublas, dl.k_proj, ws.conv_in, ws.k_buf, T_tot, fp8_scratch, stream, false);
             dense_linear(cublas, dl.v_proj, ws.conv_in, ws.v_buf, T_tot, fp8_scratch, stream, false);
@@ -1542,7 +1542,7 @@ void dflash2_draft_batch(cublasHandle_t cublas,
         bf16_linear(cublas, dl.mlp_conv_proj, ws.normed, ws.conv_coeff, T_tot, kDfConvProjDim, kHidden, stream, false);
         k_df_grouped_conv_u4<<<T_tot, 256, 0, stream>>>(ws.normed, ws.conv_coeff, dl.mlp_conv_base, ws.conv_in, 0);
 
-        if (!dense_linear_silu_gate_up_smallm(dl.gate_proj, dl.up_proj, ws.conv_in, ws.mlp_gate, T_tot, stream)) {
+        if (!dense_linear_silu_gate_up_smallm(dl.gate_proj, dl.up_proj, ws.conv_in, ws.mlp_gate, T_tot, stream, fp8_scratch)) {
             dense_linear(cublas, dl.gate_proj, ws.conv_in, ws.mlp_gate, T_tot, fp8_scratch, stream, false);
             dense_linear(cublas, dl.up_proj,   ws.conv_in, ws.mlp_up,   T_tot, fp8_scratch, stream, false);
             const int n_mlp_u4 = (T_tot * kDfFF) >> 3;
@@ -1610,7 +1610,7 @@ void dflash2_draft_batch_meta(cublasHandle_t cublas,
         k_df_grouped_conv_u4<<<T_tot, 256, 0, stream>>>(ws.normed, ws.conv_coeff, dl.attn_conv_base, ws.conv_in, 0, blk);
 
         if (!dense_linear_3way_smallm(dl.q_proj, ws.q_buf, dl.k_proj, ws.k_buf, dl.v_proj, ws.v_buf,
-                                      ws.conv_in, T_tot, stream)) {
+                                      ws.conv_in, T_tot, stream, fp8_scratch)) {
             dense_linear(cublas, dl.q_proj, ws.conv_in, ws.q_buf, T_tot, fp8_scratch, stream, false);
             dense_linear(cublas, dl.k_proj, ws.conv_in, ws.k_buf, T_tot, fp8_scratch, stream, false);
             dense_linear(cublas, dl.v_proj, ws.conv_in, ws.v_buf, T_tot, fp8_scratch, stream, false);
@@ -1631,7 +1631,7 @@ void dflash2_draft_batch_meta(cublasHandle_t cublas,
         bf16_linear(cublas, dl.mlp_conv_proj, ws.normed, ws.conv_coeff, T_tot, kDfConvProjDim, kHidden, stream, false);
         k_df_grouped_conv_u4<<<T_tot, 256, 0, stream>>>(ws.normed, ws.conv_coeff, dl.mlp_conv_base, ws.conv_in, 0, blk);
 
-        if (!dense_linear_silu_gate_up_smallm(dl.gate_proj, dl.up_proj, ws.conv_in, ws.mlp_gate, T_tot, stream)) {
+        if (!dense_linear_silu_gate_up_smallm(dl.gate_proj, dl.up_proj, ws.conv_in, ws.mlp_gate, T_tot, stream, fp8_scratch)) {
             dense_linear(cublas, dl.gate_proj, ws.conv_in, ws.mlp_gate, T_tot, fp8_scratch, stream, false);
             dense_linear(cublas, dl.up_proj,   ws.conv_in, ws.mlp_up,   T_tot, fp8_scratch, stream, false);
             const int n_mlp_u4 = (T_tot * kDfFF) >> 3;

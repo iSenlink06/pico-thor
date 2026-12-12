@@ -117,29 +117,39 @@ bool dense_linear_silu_div4_smallm(const DenseMat& W,
                                    __nv_bfloat16* fp8_scratch,
                                    cudaStream_t stream);
 
-// Fast fused FP8 small-M (M <= 32) Gate+Up+SiLU: Y = silu(X @ W_gate^T) * (X @ W_up^T).
+// Fast BF16 -> clamped FP16 pre-conversion (0-ULP bit-identical to inline bf16x8_to_f16x8_clamped).
+// Eliminates redundant per-CTA BF16->FP16 ALU inside multi-hundred/multi-thousand CTA FP8 MMA kernels!
+void dense_bf16_to_f16_clamped(const __nv_bfloat16* X,
+                               __half* X_f16,
+                               int M, int K,
+                               cudaStream_t stream);
+
+// Fast fused FP8 small-M (M <= 64) Gate+Up+SiLU: Y = silu(X @ W_gate^T) * (X @ W_up^T).
 // Reads X ONCE and eliminates the second GEMM launch + silu_mul launch + intermediate up buffer!
 bool dense_linear_silu_gate_up_smallm(const DenseMat& W_gate,
                                       const DenseMat& W_up,
                                       const __nv_bfloat16* X,
                                       __nv_bfloat16* Y,
                                       int M,
-                                      cudaStream_t stream);
+                                      cudaStream_t stream,
+                                      __nv_bfloat16* fp8_scratch = nullptr);
 
-// Fast fused 3-way & 4-way FP8 small-M (M <= 32) parallel projections sharing the exact same X[M, K]!
+// Fast fused 2/3/4-way FP8 small-M (M <= 64) parallel projections sharing the exact same X[M, K]!
 // Eliminates small-matrix launch & wave-tail overhead (e.g. QSA q+k+v+iqk = 1232=88*14 CTAs exact waves!).
 bool dense_linear_2way_smallm(const DenseMat& W0, __nv_bfloat16* Y0,
                               const DenseMat& W1, __nv_bfloat16* Y1,
                               const __nv_bfloat16* X,
                               int M,
-                              cudaStream_t stream);
+                              cudaStream_t stream,
+                              __nv_bfloat16* fp8_scratch = nullptr);
 
 bool dense_linear_3way_smallm(const DenseMat& W0, __nv_bfloat16* Y0,
                               const DenseMat& W1, __nv_bfloat16* Y1,
                               const DenseMat& W2, __nv_bfloat16* Y2,
                               const __nv_bfloat16* X,
                               int M,
-                              cudaStream_t stream);
+                              cudaStream_t stream,
+                              __nv_bfloat16* fp8_scratch = nullptr);
 
 bool dense_linear_4way_smallm(const DenseMat& W0, __nv_bfloat16* Y0,
                               const DenseMat& W1, __nv_bfloat16* Y1,
@@ -147,7 +157,8 @@ bool dense_linear_4way_smallm(const DenseMat& W0, __nv_bfloat16* Y0,
                               const DenseMat& W3, __nv_bfloat16* Y3,
                               const __nv_bfloat16* X,
                               int M,
-                              cudaStream_t stream);
+                              cudaStream_t stream,
+                              __nv_bfloat16* fp8_scratch = nullptr);
 
 // Pre-quantized BF16 -> FP8 activation descriptor for zero-redundancy sibling projections
 // (e.g. GDN in_proj_qkv + in_proj_z, QSA q + k + v + idx_qk, PLE key + value during T >= 64 prefill!).

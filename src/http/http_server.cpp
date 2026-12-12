@@ -3346,10 +3346,7 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
     });
 
     // ---- Claude Code Connection-Warming & Telemetry Probes ----
-    svr.Head("/api/hello", [](const httplib::Request&, httplib::Response& res) {
-        add_cors_headers(res);
-        res.status = 200;
-    });
+    // cpp-httplib automatically routes HEAD requests to Get handlers (stripping response body).
     svr.Get("/api/hello", [](const httplib::Request&, httplib::Response& res) {
         send_json(res, 200, ojson{{"status", "ok"}});
     });

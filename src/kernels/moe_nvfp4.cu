@@ -7319,10 +7319,13 @@ void run_moe_prefill_tcgen05_nvfp4(cublasHandle_t cublas,
         }
         m1(t_h2d);
 
-        // Auto optimal schedule on Thor sm_110a:
-        //   T >= 2048: K=16 1-stream grouped (L2-resident x_codes + gu_buf + inter, zero L2 thrash)
-        //   T <  2048: K=2  1-stream grouped
-        int K_lg = (moe_grp_chunks_env > 0) ? moe_grp_chunks_env : ((T >= 2048) ? 16 : 2);
+        // Auto optimal L2-resident schedule on Thor sm_110a (24 MiB L2 -> ~1,024 tok/chunk sweet spot!):
+        //   T >  8192: K=16 1-stream grouped
+        //   T >  4096: K=8  1-stream grouped (-9.0ms @ 8K)
+        //   T >  2048: K=4  1-stream grouped (-14.4ms @ 4K)
+        //   T <= 2048: K=2  1-stream grouped (-15.4ms @ 2K)
+        int K_lg = (moe_grp_chunks_env > 0) ? moe_grp_chunks_env
+                 : ((T > 8192) ? 16 : ((T > 4096) ? 8 : ((T > 2048) ? 4 : 2)));
         if (n_large < K_lg) K_lg = 1;
         int n_lg_st = (K_lg >= 4 && m9_streams_env >= 2) ? 2 : 1;
         const int G_ch_max = kExperts / K_lg;
@@ -8271,14 +8274,20 @@ void moe_forward(cublasHandle_t cublas,
         pdl_register(k_moe_stage1_mega_mma<1, true>, 3);
         pdl_register(k_moe_stage1_mega_mma<2, true>, 3);
         pdl_register(k_moe_stage1_mega_mma<4, true>, 3);
+        pdl_register(k_moe_stage1_mega_mma<5, true>, 3);
+        pdl_register(k_moe_stage1_mega_mma<6, true>, 3);
         pdl_register(k_moe_stage1_mega_mma<8, true>, 3);
         pdl_register(k_moe_stage1_mega_mma<1, false>, 3);
         pdl_register(k_moe_stage1_mega_mma<2, false>, 3);
         pdl_register(k_moe_stage1_mega_mma<4, false>, 3);
+        pdl_register(k_moe_stage1_mega_mma<5, false>, 3);
+        pdl_register(k_moe_stage1_mega_mma<6, false>, 3);
         pdl_register(k_moe_stage1_mega_mma<8, false>, 3);
         pdl_register(k_moe_stage1b_sort_shdn_mma<1>, 3);
         pdl_register(k_moe_stage1b_sort_shdn_mma<2>, 3);
         pdl_register(k_moe_stage1b_sort_shdn_mma<4>, 3);
+        pdl_register(k_moe_stage1b_sort_shdn_mma<5>, 3);
+        pdl_register(k_moe_stage1b_sort_shdn_mma<6>, 3);
         pdl_register(k_moe_stage1b_sort_shdn_mma<8>, 3);
         pdl_register(k_moe_gather_combine_f32_shared, 3);
         return true;
@@ -8446,6 +8455,18 @@ void moe_forward(cublasHandle_t cublas,
                     w.shared_gate.fp8, w.shared_gate.row_scale,
                     w.shared_up.fp8,   w.shared_up.row_scale,
                     x_in, ws.router_logits, ws.sh_gate_s, ws.sh_gate, ws.x_f16, T);
+            } else if (T <= 40) {
+                k_moe_stage1_mega_mma<5, true><<<49, 256, 0, stream>>>(
+                    w.router_gate, w.shared_expert_gate,
+                    w.shared_gate.fp8, w.shared_gate.row_scale,
+                    w.shared_up.fp8,   w.shared_up.row_scale,
+                    x_in, ws.router_logits, ws.sh_gate_s, ws.sh_gate, ws.x_f16, T);
+            } else if (T <= 48) {
+                k_moe_stage1_mega_mma<6, true><<<49, 256, 0, stream>>>(
+                    w.router_gate, w.shared_expert_gate,
+                    w.shared_gate.fp8, w.shared_gate.row_scale,
+                    w.shared_up.fp8,   w.shared_up.row_scale,
+                    x_in, ws.router_logits, ws.sh_gate_s, ws.sh_gate, ws.x_f16, T);
             } else {
                 k_moe_stage1_mega_mma<8, true><<<49, 256, 0, stream>>>(
                     w.router_gate, w.shared_expert_gate,
@@ -8468,6 +8489,18 @@ void moe_forward(cublasHandle_t cublas,
                     x_in, ws.router_logits, ws.sh_gate_s, ws.sh_gate, ws.x_f16, T);
             } else if (T <= 32) {
                 k_moe_stage1_mega_mma<4, false><<<49, 256, 0, stream>>>(
+                    w.router_gate, w.shared_expert_gate,
+                    w.shared_gate.fp8, w.shared_gate.row_scale,
+                    w.shared_up.fp8,   w.shared_up.row_scale,
+                    x_in, ws.router_logits, ws.sh_gate_s, ws.sh_gate, ws.x_f16, T);
+            } else if (T <= 40) {
+                k_moe_stage1_mega_mma<5, false><<<49, 256, 0, stream>>>(
+                    w.router_gate, w.shared_expert_gate,
+                    w.shared_gate.fp8, w.shared_gate.row_scale,
+                    w.shared_up.fp8,   w.shared_up.row_scale,
+                    x_in, ws.router_logits, ws.sh_gate_s, ws.sh_gate, ws.x_f16, T);
+            } else if (T <= 48) {
+                k_moe_stage1_mega_mma<6, false><<<49, 256, 0, stream>>>(
                     w.router_gate, w.shared_expert_gate,
                     w.shared_gate.fp8, w.shared_gate.row_scale,
                     w.shared_up.fp8,   w.shared_up.row_scale,
@@ -8502,6 +8535,18 @@ void moe_forward(cublasHandle_t cublas,
                     w.shared_down.fp8, w.shared_down.row_scale, ws.sh_gate, ws.sh_down, T);
             } else if (T <= 32) {
                 k_moe_stage1b_sort_shdn_mma<4><<<65, 256, 0, stream>>>(
+                    ws.router_logits, ws.topk_ids, ws.topk_weights,
+                    ws.exp_cnt, ws.exp_off, ws.exp_cur, ws.active_exp, ws.num_active,
+                    ws.sorted_tok, ws.sorted_w, ws.pair_to_sorted,
+                    w.shared_down.fp8, w.shared_down.row_scale, ws.sh_gate, ws.sh_down, T);
+            } else if (T <= 40) {
+                k_moe_stage1b_sort_shdn_mma<5><<<65, 256, 0, stream>>>(
+                    ws.router_logits, ws.topk_ids, ws.topk_weights,
+                    ws.exp_cnt, ws.exp_off, ws.exp_cur, ws.active_exp, ws.num_active,
+                    ws.sorted_tok, ws.sorted_w, ws.pair_to_sorted,
+                    w.shared_down.fp8, w.shared_down.row_scale, ws.sh_gate, ws.sh_down, T);
+            } else if (T <= 48) {
+                k_moe_stage1b_sort_shdn_mma<6><<<65, 256, 0, stream>>>(
                     ws.router_logits, ws.topk_ids, ws.topk_weights,
                     ws.exp_cnt, ws.exp_off, ws.exp_cur, ws.active_exp, ws.num_active,
                     ws.sorted_tok, ws.sorted_w, ws.pair_to_sorted,
@@ -8563,7 +8608,7 @@ void moe_forward(cublasHandle_t cublas,
     const bool capturing = (cudaStreamIsCapturing(stream, &cs_cap) == cudaSuccess && cs_cap != cudaStreamCaptureStatusNone);
     static const int moe_l2_prep_env = []() {
         const char* e = std::getenv("PICO_MOE_L2_PREP");
-        return e ? std::atoi(e) : 0; // 0 = untiled (faster on 260K w/ early tc05_gu overlap)
+        return e ? std::atoi(e) : 0; // 0 = untiled (faster on 32K..260K w/ early tc05_gu overlap)
     }();
     const bool use_tc05_prefill = (T > 64 && !capturing && shared_big_ws != nullptr && ws.h_meta_pinned != nullptr);
     const int l2_prep_tile = (use_tc05_prefill && moe_l2_prep_env >= 256 && T > moe_l2_prep_env) ? moe_l2_prep_env : 0;

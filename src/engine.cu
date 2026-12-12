@@ -180,6 +180,8 @@ inline int pick_ddtree_N(int B, int min_headroom, float mean_al = 4.0f) {
     int want = 0;
     if (mode == 1) {
         if (B <= 2)      want = (mean_al < 2.8f) ? 6 : 8;
+        else if (B <= 4) want = (mean_al >= 3.65f) ? 8 : 4;
+        else if (B <= 6) want = (mean_al >= 3.30f) ? 6 : 4;
         else             want = 4;
     } else {
         want = mode;
@@ -4049,13 +4051,13 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
                 if (s->blk1_steps >= 16) probe_due = true;
             }
             const float mean_al = sum_al / (float)K;
-            // Empirically calibrated Thor sm_110a cutoffs (with FP8 DFlash2 + MT=1 MoE + overlapped PLE):
-            //   K=3..4: DEC1~18.5ms, TREE4+DF4~38ms (2.05x) -> keep DDTree N=4 unless mean_al < 1.65!
-            //   K=5..6: DEC1~23.0ms, TREE4+DF4~56ms (2.43x) -> cut_k6 = 2.55 (env PICO_BLK1_CUT_K6)
+            // Empirically calibrated Thor sm_110a cutoffs (v0.9.0 CUDA 13.5 + M_TILES=5,6 + PREF16):
+            //   K=3..4: DEC1~19.0ms, TREE4+DF4~34.3ms (1.81x) -> keep DDTree N=4 unless mean_al < 1.65!
+            //   K=5..6: DEC1~22.4ms, TREE4+DF4~49.9ms (2.23x), TREE6+DF6~63.7ms -> cut_k6 = 2.30 (env PICO_BLK1_CUT_K6)
             //   K=7..8: DEC1=26.0ms, VER4+DF4~66ms  (2.54x) -> low_cut = 3.10
             static const float cut_k6 = []() {
                 const char* e = std::getenv("PICO_BLK1_CUT_K6");
-                return (e && e[0]) ? (float)std::atof(e) : 2.55f;
+                return (e && e[0]) ? (float)std::atof(e) : 2.30f;
             }();
             const float low_cut  = (K <= 4) ? 1.65f : (K <= 6 ? cut_k6 : 3.10f);
             const float high_cut = (K <= 4) ? 6.50f : (K <= 6 ? 4.60f : 4.30f);

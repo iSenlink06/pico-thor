@@ -780,11 +780,11 @@ __global__ void k_hc4_down_f16_splits_injw(const uint8_t* __restrict__ W_down,  
         for (int j = 0; j < 4; ++j) sm[wid][lane][mt * 4 + j] = d[mt][j];
     }
     __syncthreads();
-    if (wid == 0) {
+    {
         const int m0 = tid * 2, m1 = m0 + 1;
         float* dst = part + (size_t)ks * (M * kHCRank);
 #pragma unroll
-        for (int mt = 0; mt < M_TILES; ++mt) {
+        for (int mt = wid; mt < M_TILES; mt += 4) {
             float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
@@ -1297,7 +1297,7 @@ void k_hc4_inj_norm_down_m1(const __nv_bfloat16* hyper,                   // [1,
 // Fused L2-hot down_reduce+SiLU -> SMEM + 256-bit ld_v8_u32 W_up + Sigmoid Mix Reduce (T = 2..32)!
 // Grid = 64 CTAs (32 cols/CTA, 256 threads = 2 stream-groups of 4 warps -> 2x less part L2 traffic + 256-bit v8 BW!).
 template <int K_SPLITS, int M_TILES>
-__global__ __launch_bounds__(256, M_TILES == 1 ? 5 : (M_TILES <= 4 ? 4 : 2))
+__global__ __launch_bounds__(256, M_TILES == 1 ? 5 : (M_TILES <= 4 ? 4 : (M_TILES <= 6 ? 3 : 2)))
 void k_hc4_up_mix_fp8_mma_v8_fused(const float* part,                         // [K_SPLITS, M, 256]
                                               const float* __restrict__ down_row_scale,  // [256]
                                               const uint8_t* __restrict__ W_fp8,         // [8192, 256]
@@ -1661,11 +1661,11 @@ __global__ void k_hc4_down_f16_1r_splits(const uint8_t* __restrict__ W_down,  //
         for (int j = 0; j < 4; ++j) sm[wid][lane][mt * 4 + j] = d[mt][j];
     }
     __syncthreads();
-    if (wid == 0) {
+    {
         const int m0 = tid * 2, m1 = m0 + 1;
         float* dst = part + (size_t)ks * (M * kHCRank);
 #pragma unroll
-        for (int mt = 0; mt < M_TILES; ++mt) {
+        for (int mt = wid; mt < M_TILES; mt += 4) {
             float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
@@ -2272,12 +2272,16 @@ static void hc4_mix_impl(cublasHandle_t cublas,
         pdl_register(k_hc4_down_f16_splits_injw<5, 1, 4>);
         pdl_register(k_hc4_down_f16_splits_injw<6, 2, 16>);
         pdl_register(k_hc4_down_f16_splits_injw<6, 4, 16>);
+        pdl_register(k_hc4_down_f16_splits_injw<6, 5, 16>);
+        pdl_register(k_hc4_down_f16_splits_injw<6, 6, 16>);
         pdl_register(k_hc4_down_f16_splits_injw<6, 8, 16>);
         pdl_register(k_hc4_down_f16_splits_injw<4, 1, 16>);
         pdl_register(k_hc4_up_mix_fp8_mma_v8_fused<6, 1>);
         pdl_register(k_hc4_up_mix_fp8_mma_v8_fused<5, 1>);
         pdl_register(k_hc4_up_mix_fp8_mma_v8_fused<6, 2>);
         pdl_register(k_hc4_up_mix_fp8_mma_v8_fused<6, 4>);
+        pdl_register(k_hc4_up_mix_fp8_mma_v8_fused<6, 5>);
+        pdl_register(k_hc4_up_mix_fp8_mma_v8_fused<6, 6>);
         pdl_register(k_hc4_up_mix_fp8_mma_v8_fused<6, 8>);
         pdl_register(k_hc4_up_mix_fp8_mma_v8_fused<4, 1>);
         pdl_register(k_hc4_up_mix_fp8_mma_v8_128<6, 1>);
@@ -2394,6 +2398,22 @@ static void hc4_mix_impl(cublasHandle_t cublas,
                     do_inj ? hc.block_inject : nullptr, do_inj ? inject_w_out : nullptr, T);
                 m1(t_dn); m0();
                 k_hc4_up_mix_fp8_mma_v8_fused<6, 4><<<kHidden / 32, 256, 0, stream>>>(
+                    part, hc.down.row_scale, hc.up.fp8, hc.up.row_scale, scratch_xn, mixed_out, T);
+            } else if (T <= 40) {
+                const int n_down_ctas = (kHCRank / 16) * 6 + (do_inj ? 16 : 0);
+                k_hc4_down_f16_splits_injw<6, 5><<<n_down_ctas, 128, 0, stream>>>(
+                    hc.down.fp8, xn_f16, part, scratch_xn,
+                    do_inj ? hc.block_inject : nullptr, do_inj ? inject_w_out : nullptr, T);
+                m1(t_dn); m0();
+                k_hc4_up_mix_fp8_mma_v8_fused<6, 5><<<kHidden / 32, 256, 0, stream>>>(
+                    part, hc.down.row_scale, hc.up.fp8, hc.up.row_scale, scratch_xn, mixed_out, T);
+            } else if (T <= 48) {
+                const int n_down_ctas = (kHCRank / 16) * 6 + (do_inj ? 16 : 0);
+                k_hc4_down_f16_splits_injw<6, 6><<<n_down_ctas, 128, 0, stream>>>(
+                    hc.down.fp8, xn_f16, part, scratch_xn,
+                    do_inj ? hc.block_inject : nullptr, do_inj ? inject_w_out : nullptr, T);
+                m1(t_dn); m0();
+                k_hc4_up_mix_fp8_mma_v8_fused<6, 6><<<kHidden / 32, 256, 0, stream>>>(
                     part, hc.down.row_scale, hc.up.fp8, hc.up.row_scale, scratch_xn, mixed_out, T);
             } else {
                 const int n_down_ctas = (kHCRank / 16) * 6 + (do_inj ? 16 : 0);

@@ -17722,7 +17722,7 @@ void run_qsa_flash_tcgen05_g16(const __nv_bfloat16* q_gate,
     }();
     static const int local_win_env = []() {
         const char* e = std::getenv("PICO_QSA_LOCAL_WIN");
-        return e ? std::atoi(e) : 128; // Local W=128 block complementary zip
+        return e ? std::atoi(e) : 256; // Local W=256 block complementary zip (-2.5ms @ 20K, 0-ULP exact!)
     }();
     static const bool flash_rev_env = []() {
         const char* e = std::getenv("PICO_QSA_FLASH_REV");
@@ -20482,7 +20482,7 @@ void qsa_forward(cublasHandle_t cublas,
     bool q_need_sc = false, k_need_sc = false, v_need_sc = false, iqk_need_sc = false;
     if (!dense_linear_4way_smallm(w.q_proj, scratch_qgate, w.k_proj, scratch_k,
                                   w.v_proj, scratch_v, w.idx_qk_proj, scratch_iqk,
-                                  x_in, T, stream)) {
+                                  x_in, T, stream, fp8_scratch)) {
         if (use_merged_kviqk) {
             const bool pad16_ws = (out_deferred_scale != nullptr);
             q_need_sc = dense_linear(cublas, w.q_proj, x_in, scratch_qgate, T, fp8_scratch, stream, false, true, in_precomputed_amax, pad16_ws);
@@ -20675,7 +20675,7 @@ void qsa_forward_batch(cublasHandle_t cublas,
     // 1) Shared batched projections across all B slots (4-way fused for T_tot <= 32 FP8!)
     if (!dense_linear_4way_smallm(w.q_proj, scratch_qgate, w.k_proj, scratch_k,
                                   w.v_proj, scratch_v, w.idx_qk_proj, scratch_iqk,
-                                  x_in, T_tot, stream)) {
+                                  x_in, T_tot, stream, fp8_scratch)) {
         dense_linear(cublas, w.q_proj,      x_in, scratch_qgate, T_tot, fp8_scratch, stream, false, false);
         dense_linear(cublas, w.k_proj,      x_in, scratch_k,     T_tot, fp8_scratch, stream, false, false);
         dense_linear(cublas, w.v_proj,      x_in, scratch_v,     T_tot, fp8_scratch, stream, false, false);
@@ -20756,7 +20756,7 @@ void qsa_forward_batch_meta(cublasHandle_t cublas,
     // 1) Shared batched projections across all B slots (4-way fused for T_tot <= 32 FP8!)
     if (!dense_linear_4way_smallm(w.q_proj, scratch_qgate, w.k_proj, scratch_k,
                                   w.v_proj, scratch_v, w.idx_qk_proj, scratch_iqk,
-                                  x_in, T_tot, stream)) {
+                                  x_in, T_tot, stream, fp8_scratch)) {
         dense_linear(cublas, w.q_proj,      x_in, scratch_qgate, T_tot, fp8_scratch, stream, false, false);
         dense_linear(cublas, w.k_proj,      x_in, scratch_k,     T_tot, fp8_scratch, stream, false, false);
         dense_linear(cublas, w.v_proj,      x_in, scratch_v,     T_tot, fp8_scratch, stream, false, false);
@@ -21440,7 +21440,7 @@ void qsa_forward_varlen(cublasHandle_t cublas,
     bool q_need_sc = false, k_need_sc = false, v_need_sc = false, iqk_need_sc = false;
     if (!dense_linear_4way_smallm(w.q_proj, scratch_qgate, w.k_proj, scratch_k,
                                   w.v_proj, scratch_v, w.idx_qk_proj, scratch_iqk,
-                                  x_in, T_tot, stream)) {
+                                  x_in, T_tot, stream, fp8_scratch)) {
         if (use_merged_kviqk) {
             const bool pad16_ws = (out_deferred_scale != nullptr);
             q_need_sc = dense_linear(cublas, w.q_proj, x_in, scratch_qgate, T_tot, fp8_scratch, stream, false, true, in_precomputed_amax, pad16_ws);

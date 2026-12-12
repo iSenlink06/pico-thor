@@ -154,7 +154,7 @@ __global__ void k_gdn_qkv_z_ab_m1(const uint8_t* __restrict__ w_qkv,
     }
 }
 
-template <int M_TILES>
+template <int M_TILES, bool X_IS_F16 = false>
 __global__ void k_gdn_qkv_z_ab_mma(const uint8_t* __restrict__ w_qkv,
                                    const float* __restrict__ sc_qkv,
                                    const uint8_t* __restrict__ w_z,
@@ -170,7 +170,8 @@ __global__ void k_gdn_qkv_z_ab_mma(const uint8_t* __restrict__ w_qkv,
                                    float* beta_out,
                                    float* trace_g,
                                    float* trace_beta,
-                                   int M) {
+                                   int M,
+                                   const __half* x_f16 = nullptr) {
     const int bid  = blockIdx.x;
     const int tx   = threadIdx.x;
     const int wid  = tx >> 5;
@@ -244,10 +245,19 @@ __global__ void k_gdn_qkv_z_ab_mma(const uint8_t* __restrict__ w_qkv,
 #pragma unroll
     for (int mt = 0; mt < M_TILES; ++mt) {
         const int mr = mt * 8 + gid;
-        xm[mt] = (mr < M) ? reinterpret_cast<const uint4*>(x_in + (size_t)mr * kHidden) : nullptr;
+        if constexpr (X_IS_F16) {
+            xm[mt] = (mr < M) ? reinterpret_cast<const uint4*>(x_f16 + (size_t)mr * kHidden) : nullptr;
+        } else {
+            xm[mt] = (mr < M) ? reinterpret_cast<const uint4*>(x_in + (size_t)mr * kHidden) : nullptr;
+        }
         d[mt][0]=0.0f; d[mt][1]=0.0f; d[mt][2]=0.0f; d[mt][3]=0.0f;
     }
     const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    auto load_x = [&](const uint4* ptr, int off) -> uint4 {
+        if (!ptr) return z4;
+        if constexpr (X_IS_F16) return ptr[off];
+        else                    return bf16x8_to_f16x8_clamped(ptr[off]);
+    };
 
     // 256-bit v8.u32 loads (kHidden=2048 -> 16 k128 chunks across 8 warps = 2 iters/warp)
     for (int k128 = wid; k128 < (kHidden >> 7); k128 += 8) {
@@ -260,7 +270,7 @@ __global__ void k_gdn_qkv_z_ab_mma(const uint8_t* __restrict__ w_qkv,
             uint32_t a[4];
 #pragma unroll
             for (int sub = 0; sub < 4; ++sub) {
-                uint4 xv = xm[0] ? bf16x8_to_f16x8_clamped(xm[0][xoff + sub]) : z4;
+                uint4 xv = load_x(xm[0], xoff + sub);
                 gdn_fp8x4_to_f16x2_pair(w0[sub * 2 + 0], a[0], a[2]); gdn_fp8x4_to_f16x2_pair(w1[sub * 2 + 0], a[1], a[3]);
                 mma_f16_m16n8k16(d[0], a, xv.x, xv.y);
                 gdn_fp8x4_to_f16x2_pair(w0[sub * 2 + 1], a[0], a[2]); gdn_fp8x4_to_f16x2_pair(w1[sub * 2 + 1], a[1], a[3]);
@@ -274,7 +284,7 @@ __global__ void k_gdn_qkv_z_ab_mma(const uint8_t* __restrict__ w_qkv,
                 gdn_fp8x4_to_f16x2_pair(w0[sub * 2 + 1], a1[0], a1[2]); gdn_fp8x4_to_f16x2_pair(w1[sub * 2 + 1], a1[1], a1[3]);
 #pragma unroll
                 for (int mt = 0; mt < M_TILES; ++mt) {
-                    uint4 xv = xm[mt] ? bf16x8_to_f16x8_clamped(xm[mt][xoff + sub]) : z4;
+                    uint4 xv = load_x(xm[mt], xoff + sub);
                     mma_f16_m16n8k16(d[mt], a0, xv.x, xv.y);
                     mma_f16_m16n8k16(d[mt], a1, xv.z, xv.w);
                 }
@@ -283,8 +293,8 @@ __global__ void k_gdn_qkv_z_ab_mma(const uint8_t* __restrict__ w_qkv,
     }
 
     const float* sc_p = is_z ? sc_z : sc_qkv;
-    const float sc0 = (wid == 0) ? __ldg(sc_p + row0) : 0.0f;
-    const float sc1 = (wid == 0) ? __ldg(sc_p + row1) : 0.0f;
+    const float sc0 = (wid < kSmMT) ? __ldg(sc_p + row0) : 0.0f;
+    const float sc1 = (wid < kSmMT) ? __ldg(sc_p + row1) : 0.0f;
     __nv_bfloat16* Yb = is_z ? z_out : qkv_out;
     const int m0 = tid * 2, m1 = m0 + 1;
 #pragma unroll
@@ -295,20 +305,21 @@ __global__ void k_gdn_qkv_z_ab_mma(const uint8_t* __restrict__ w_qkv,
 #pragma unroll
         for (int lm = 0; lm < kSmMT; ++lm) {
             const int mt = mt0 + lm;
+            if (mt < M_TILES) {
 #pragma unroll
-            for (int r = 0; r < 4; ++r) sm.red[wid][lane][lm * 4 + r] = d[mt][r];
+                for (int r = 0; r < 4; ++r) sm.red[wid][lane][lm * 4 + r] = d[mt][r];
+            }
         }
         __syncthreads();
 
-        if (wid == 0) {
-#pragma unroll
-            for (int lm = 0; lm < kSmMT; ++lm) {
-                const int mt = mt0 + lm;
+        if (wid < kSmMT) {
+            const int mt = mt0 + wid;
+            if (mt < M_TILES) {
                 float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
                 for (int w = 0; w < 8; ++w) {
 #pragma unroll
-                    for (int r = 0; r < 4; ++r) s[r] += sm.red[w][lane][lm * 4 + r];
+                    for (int r = 0; r < 4; ++r) s[r] += sm.red[w][lane][wid * 4 + r];
                 }
                 const int gm0 = mt * 8 + m0, gm1 = mt * 8 + m1;
                 if (gm0 < M) { Yb[(size_t)gm0 * N + row0] = f32_to_bf16(s[0] * sc0); Yb[(size_t)gm0 * N + row1] = f32_to_bf16(s[2] * sc1); }
@@ -8549,23 +8560,8 @@ k_gdn_chunk64_kkqk_solve_wu_fused(const __nv_bfloat16* __restrict__ buf_Q,      
     const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
     const float4 zf4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
-    // W/U warp-paired coords (exact match with wu_fused_v2!)
-    const int wu_pair = wid >> 2;
-    const int wu_cn   = wid & 3;
-    const int rm_a    = wu_pair;
-    const int rm_b    = 3 - wu_pair;
-    const int a_row_a = rm_a * 16 + (lane & 15);
-    const int a_row_b = rm_b * 16 + (lane & 15);
-    const int b_sub   = lane & 15;
-    const int nt_off  = wu_cn * 4;
-    const int r0a = rm_a * 16 + gid, r1a = r0a + 8;
-    const int r0b = rm_b * 16 + gid, r1b = r0b + 8;
-    const int r0a_sw = r0a & 7, r1a_sw = r1a & 7;
-    const int r0b_sw = r0b & 7, r1b_sw = r1b & 7;
-    const int r_v8 = tid >> 3;
-    const int c_v8 = tid & 7;
-
     // Phase C+D: Solve T AND immediately compute U = T @ V_beta & W = Tk @ K (ZERO buf_T global R/W!)
+    // Compute Phase-D warp coords inside D2/D3 so they do not stay live across Phase C (0 spills under nvcc 13.5!).
     for (int h_loc = 0; h_loc < 2; ++h_loc) {
         const int hv = hk * 2 + h_loc;
         const size_t ch_hv = (size_t)c * kGdnVHeads + hv;
@@ -8866,6 +8862,20 @@ k_gdn_chunk64_kkqk_solve_wu_fused(const __nv_bfloat16* __restrict__ buf_Q,      
         asm volatile("cp.async.commit_group; cp.async.wait_group 0;\n");
         __syncthreads();
         {
+            const int wu_pair = wid >> 2;
+            const int wu_cn   = wid & 3;
+            const int rm_a    = wu_pair;
+            const int rm_b    = 3 - wu_pair;
+            const int a_row_a = rm_a * 16 + (lane & 15);
+            const int a_row_b = rm_b * 16 + (lane & 15);
+            const int b_sub   = lane & 15;
+            const int nt_off  = wu_cn * 4;
+            const int r0a = rm_a * 16 + gid, r1a = r0a + 8;
+            const int r0b = rm_b * 16 + gid, r1b = r0b + 8;
+            const int r0a_sw = r0a & 7, r1a_sw = r1a & 7;
+            const int r0b_sw = r0b & 7, r1b_sw = r1b & 7;
+            const int r_v8 = tid >> 3;
+            const int c_v8 = tid & 7;
             float acc_a[4][4] = {};
             float acc_b[4][4] = {};
             for (int k16 = 0; k16 <= rm_b; ++k16) {
@@ -8944,6 +8954,20 @@ k_gdn_chunk64_kkqk_solve_wu_fused(const __nv_bfloat16* __restrict__ buf_Q,      
         asm volatile("cp.async.wait_group 0;\n");
         __syncthreads();
         {
+            const int wu_pair = wid >> 2;
+            const int wu_cn   = wid & 3;
+            const int rm_a    = wu_pair;
+            const int rm_b    = 3 - wu_pair;
+            const int a_row_a = rm_a * 16 + (lane & 15);
+            const int a_row_b = rm_b * 16 + (lane & 15);
+            const int b_sub   = lane & 15;
+            const int nt_off  = wu_cn * 4;
+            const int r0a = rm_a * 16 + gid, r1a = r0a + 8;
+            const int r0b = rm_b * 16 + gid, r1b = r0b + 8;
+            const int r0a_sw = r0a & 7, r1a_sw = r1a & 7;
+            const int r0b_sw = r0b & 7, r1b_sw = r1b & 7;
+            const int r_v8 = tid >> 3;
+            const int c_v8 = tid & 7;
             auto sm_Tk_src = PACK_TK ? sm_Tkbf16 : sm_Tbf16;
             float acc_a[4][4] = {};
             float acc_b[4][4] = {};
@@ -11316,10 +11340,18 @@ static inline void gdn_register_pdl() {
         const int gm = e ? std::atoi(e) : 15;
         if (gm & 1) {
             pdl_register(k_gdn_qkv_z_ab_m1, 1);
-            pdl_register(k_gdn_qkv_z_ab_mma<1>, 1);
-            pdl_register(k_gdn_qkv_z_ab_mma<2>, 1);
-            pdl_register(k_gdn_qkv_z_ab_mma<4>, 1);
-            pdl_register(k_gdn_qkv_z_ab_mma<8>, 1);
+            pdl_register(k_gdn_qkv_z_ab_mma<1, false>, 1);
+            pdl_register(k_gdn_qkv_z_ab_mma<2, false>, 1);
+            pdl_register(k_gdn_qkv_z_ab_mma<4, false>, 1);
+            pdl_register(k_gdn_qkv_z_ab_mma<5, false>, 1);
+            pdl_register(k_gdn_qkv_z_ab_mma<6, false>, 1);
+            pdl_register(k_gdn_qkv_z_ab_mma<8, false>, 1);
+            pdl_register(k_gdn_qkv_z_ab_mma<1, true>, 1);
+            pdl_register(k_gdn_qkv_z_ab_mma<2, true>, 1);
+            pdl_register(k_gdn_qkv_z_ab_mma<4, true>, 1);
+            pdl_register(k_gdn_qkv_z_ab_mma<5, true>, 1);
+            pdl_register(k_gdn_qkv_z_ab_mma<6, true>, 1);
+            pdl_register(k_gdn_qkv_z_ab_mma<8, true>, 1);
         }
         if (gm & 2) {
             pdl_register(k_gdn_conv1d_silu_l2norm_t1, 1);
@@ -11344,6 +11376,49 @@ static inline void gdn_register_pdl() {
         return true;
     }();
     (void)reg;
+}
+
+static inline void dispatch_gdn_qkv_z_ab(const GdnWeights& w,
+                                         const __nv_bfloat16* x_in,
+                                         __nv_bfloat16* scratch_qkv_raw,
+                                         __nv_bfloat16* scratch_z,
+                                         float* scratch_a,
+                                         float* scratch_b,
+                                         float* trace_g,
+                                         float* trace_beta,
+                                         __nv_bfloat16* fp8_scratch,
+                                         int M,
+                                         cudaStream_t stream) {
+    if (M == 1) {
+        k_gdn_qkv_z_ab_m1<<<1568, 256, 0, stream>>>(
+            w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
+            w.in_proj_z.fp8, w.in_proj_z.row_scale,
+            w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
+            scratch_qkv_raw, scratch_z, scratch_a, scratch_b, trace_g, trace_beta);
+        return;
+    }
+    static const bool pref16_en = []() {
+        const char* e = std::getenv("PICO_PREF16");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    const bool use_pref16 = pref16_en && (M >= 9) && (fp8_scratch != nullptr) && (x_in != fp8_scratch);
+    if (use_pref16) {
+        __half* xf = reinterpret_cast<__half*>(fp8_scratch);
+        dense_bf16_to_f16_clamped(x_in, xf, M, kHidden, stream);
+        if (M <= 8)       k_gdn_qkv_z_ab_mma<1, true><<<800, 256, 0, stream>>>(w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale, w.in_proj_z.fp8, w.in_proj_z.row_scale, w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias, scratch_qkv_raw, scratch_z, scratch_a, scratch_b, trace_g, trace_beta, M, xf);
+        else if (M <= 16) k_gdn_qkv_z_ab_mma<2, true><<<800, 256, 0, stream>>>(w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale, w.in_proj_z.fp8, w.in_proj_z.row_scale, w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias, scratch_qkv_raw, scratch_z, scratch_a, scratch_b, trace_g, trace_beta, M, xf);
+        else if (M <= 32) k_gdn_qkv_z_ab_mma<4, true><<<800, 256, 0, stream>>>(w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale, w.in_proj_z.fp8, w.in_proj_z.row_scale, w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias, scratch_qkv_raw, scratch_z, scratch_a, scratch_b, trace_g, trace_beta, M, xf);
+        else if (M <= 40) k_gdn_qkv_z_ab_mma<5, true><<<800, 256, 0, stream>>>(w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale, w.in_proj_z.fp8, w.in_proj_z.row_scale, w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias, scratch_qkv_raw, scratch_z, scratch_a, scratch_b, trace_g, trace_beta, M, xf);
+        else if (M <= 48) k_gdn_qkv_z_ab_mma<6, true><<<800, 256, 0, stream>>>(w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale, w.in_proj_z.fp8, w.in_proj_z.row_scale, w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias, scratch_qkv_raw, scratch_z, scratch_a, scratch_b, trace_g, trace_beta, M, xf);
+        else              k_gdn_qkv_z_ab_mma<8, true><<<800, 256, 0, stream>>>(w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale, w.in_proj_z.fp8, w.in_proj_z.row_scale, w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias, scratch_qkv_raw, scratch_z, scratch_a, scratch_b, trace_g, trace_beta, M, xf);
+        return;
+    }
+    if (M <= 8)       k_gdn_qkv_z_ab_mma<1, false><<<800, 256, 0, stream>>>(w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale, w.in_proj_z.fp8, w.in_proj_z.row_scale, w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias, scratch_qkv_raw, scratch_z, scratch_a, scratch_b, trace_g, trace_beta, M);
+    else if (M <= 16) k_gdn_qkv_z_ab_mma<2, false><<<800, 256, 0, stream>>>(w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale, w.in_proj_z.fp8, w.in_proj_z.row_scale, w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias, scratch_qkv_raw, scratch_z, scratch_a, scratch_b, trace_g, trace_beta, M);
+    else if (M <= 32) k_gdn_qkv_z_ab_mma<4, false><<<800, 256, 0, stream>>>(w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale, w.in_proj_z.fp8, w.in_proj_z.row_scale, w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias, scratch_qkv_raw, scratch_z, scratch_a, scratch_b, trace_g, trace_beta, M);
+    else if (M <= 40) k_gdn_qkv_z_ab_mma<5, false><<<800, 256, 0, stream>>>(w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale, w.in_proj_z.fp8, w.in_proj_z.row_scale, w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias, scratch_qkv_raw, scratch_z, scratch_a, scratch_b, trace_g, trace_beta, M);
+    else if (M <= 48) k_gdn_qkv_z_ab_mma<6, false><<<800, 256, 0, stream>>>(w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale, w.in_proj_z.fp8, w.in_proj_z.row_scale, w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias, scratch_qkv_raw, scratch_z, scratch_a, scratch_b, trace_g, trace_beta, M);
+    else              k_gdn_qkv_z_ab_mma<8, false><<<800, 256, 0, stream>>>(w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale, w.in_proj_z.fp8, w.in_proj_z.row_scale, w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias, scratch_qkv_raw, scratch_z, scratch_a, scratch_b, trace_g, trace_beta, M);
 }
 
 } // namespace
@@ -11397,47 +11472,10 @@ void gdn_forward(cublasHandle_t cublas,
     int z_stride_eff   = kGdnVDim;
     if (T <= 64 && w.in_proj_qkv.dtype == DenseDType::FP8 &&
         w.in_proj_z.dtype == DenseDType::FP8) {
-        if (T == 1) {
-            k_gdn_qkv_z_ab_m1<<<1568, 256, 0, stream>>>(
-                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
-                w.in_proj_z.fp8, w.in_proj_z.row_scale,
-                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
-                scratch_qkv_raw, scratch_z, scratch_a, scratch_b,
-                save_tr ? trace_out->g_val : nullptr,
-                save_tr ? trace_out->beta  : nullptr);
-        } else if (T <= 8) {
-            k_gdn_qkv_z_ab_mma<1><<<800, 256, 0, stream>>>(
-                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
-                w.in_proj_z.fp8, w.in_proj_z.row_scale,
-                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
-                scratch_qkv_raw, scratch_z, scratch_a, scratch_b,
-                save_tr ? trace_out->g_val : nullptr,
-                save_tr ? trace_out->beta  : nullptr, T);
-        } else if (T <= 16) {
-            k_gdn_qkv_z_ab_mma<2><<<800, 256, 0, stream>>>(
-                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
-                w.in_proj_z.fp8, w.in_proj_z.row_scale,
-                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
-                scratch_qkv_raw, scratch_z, scratch_a, scratch_b,
-                save_tr ? trace_out->g_val : nullptr,
-                save_tr ? trace_out->beta  : nullptr, T);
-        } else if (T <= 32) {
-            k_gdn_qkv_z_ab_mma<4><<<800, 256, 0, stream>>>(
-                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
-                w.in_proj_z.fp8, w.in_proj_z.row_scale,
-                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
-                scratch_qkv_raw, scratch_z, scratch_a, scratch_b,
-                save_tr ? trace_out->g_val : nullptr,
-                save_tr ? trace_out->beta  : nullptr, T);
-        } else {
-            k_gdn_qkv_z_ab_mma<8><<<800, 256, 0, stream>>>(
-                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
-                w.in_proj_z.fp8, w.in_proj_z.row_scale,
-                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
-                scratch_qkv_raw, scratch_z, scratch_a, scratch_b,
-                save_tr ? trace_out->g_val : nullptr,
-                save_tr ? trace_out->beta  : nullptr, T);
-        }
+        dispatch_gdn_qkv_z_ab(w, x_in, scratch_qkv_raw, scratch_z, scratch_a, scratch_b,
+                              save_tr ? trace_out->g_val : nullptr,
+                              save_tr ? trace_out->beta  : nullptr,
+                              fp8_scratch, T, stream);
     } else {
         // Shared FP8 input quantization across in_proj_qkv + in_proj_z during T >= 64 prefill!
         gm0();
@@ -11643,37 +11681,8 @@ void gdn_forward_batch(cublasHandle_t cublas,
     // 1) Shared batched projections across all B slots (mega-fused qkv+z+ab+g/beta for T_tot<=64 FP8!)
     if (T_tot <= 64 && w.in_proj_qkv.dtype == DenseDType::FP8 &&
         w.in_proj_z.dtype == DenseDType::FP8) {
-        if (T_tot == 1) {
-            k_gdn_qkv_z_ab_m1<<<1568, 256, 0, stream>>>(
-                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
-                w.in_proj_z.fp8, w.in_proj_z.row_scale,
-                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
-                scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr);
-        } else if (T_tot <= 8) {
-            k_gdn_qkv_z_ab_mma<1><<<800, 256, 0, stream>>>(
-                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
-                w.in_proj_z.fp8, w.in_proj_z.row_scale,
-                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
-                scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr, T_tot);
-        } else if (T_tot <= 16) {
-            k_gdn_qkv_z_ab_mma<2><<<800, 256, 0, stream>>>(
-                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
-                w.in_proj_z.fp8, w.in_proj_z.row_scale,
-                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
-                scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr, T_tot);
-        } else if (T_tot <= 32) {
-            k_gdn_qkv_z_ab_mma<4><<<800, 256, 0, stream>>>(
-                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
-                w.in_proj_z.fp8, w.in_proj_z.row_scale,
-                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
-                scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr, T_tot);
-        } else {
-            k_gdn_qkv_z_ab_mma<8><<<800, 256, 0, stream>>>(
-                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
-                w.in_proj_z.fp8, w.in_proj_z.row_scale,
-                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
-                scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr, T_tot);
-        }
+        dispatch_gdn_qkv_z_ab(w, x_in, scratch_qkv_raw, scratch_z, scratch_a, scratch_b,
+                              nullptr, nullptr, fp8_scratch, T_tot, stream);
     } else {
         dense_linear(cublas, w.in_proj_qkv, x_in, scratch_qkv_raw, T_tot, fp8_scratch, stream, false, false);
         dense_linear(cublas, w.in_proj_z,   x_in, scratch_z,       T_tot, fp8_scratch, stream, false, false);
@@ -11803,37 +11812,8 @@ void gdn_forward_batch_meta(cublasHandle_t cublas,
     // 1) Shared batched projections across all B slots (mega-fused qkv+z+ab+g/beta for T_tot <= 64 FP8!)
     if (T_tot <= 64 && w.in_proj_qkv.dtype == DenseDType::FP8 &&
         w.in_proj_z.dtype == DenseDType::FP8) {
-        if (T_tot == 1) {
-            k_gdn_qkv_z_ab_m1<<<1568, 256, 0, stream>>>(
-                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
-                w.in_proj_z.fp8, w.in_proj_z.row_scale,
-                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
-                scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr);
-        } else if (T_tot <= 8) {
-            k_gdn_qkv_z_ab_mma<1><<<800, 256, 0, stream>>>(
-                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
-                w.in_proj_z.fp8, w.in_proj_z.row_scale,
-                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
-                scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr, T_tot);
-        } else if (T_tot <= 16) {
-            k_gdn_qkv_z_ab_mma<2><<<800, 256, 0, stream>>>(
-                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
-                w.in_proj_z.fp8, w.in_proj_z.row_scale,
-                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
-                scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr, T_tot);
-        } else if (T_tot <= 32) {
-            k_gdn_qkv_z_ab_mma<4><<<800, 256, 0, stream>>>(
-                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
-                w.in_proj_z.fp8, w.in_proj_z.row_scale,
-                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
-                scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr, T_tot);
-        } else {
-            k_gdn_qkv_z_ab_mma<8><<<800, 256, 0, stream>>>(
-                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
-                w.in_proj_z.fp8, w.in_proj_z.row_scale,
-                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
-                scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr, T_tot);
-        }
+        dispatch_gdn_qkv_z_ab(w, x_in, scratch_qkv_raw, scratch_z, scratch_a, scratch_b,
+                              nullptr, nullptr, fp8_scratch, T_tot, stream);
     } else {
         dense_linear(cublas, w.in_proj_qkv, x_in, scratch_qkv_raw, T_tot, fp8_scratch, stream, false, false);
         dense_linear(cublas, w.in_proj_z,   x_in, scratch_z,       T_tot, fp8_scratch, stream, false, false);
@@ -12094,37 +12074,8 @@ void gdn_forward_varlen(cublasHandle_t cublas,
     bool qkv_need_sc = false;
     bool z_need_sc   = false;
     if (T_tot <= 64 && w.in_proj_qkv.dtype == DenseDType::FP8 && w.in_proj_z.dtype == DenseDType::FP8) {
-        if (T_tot == 1) {
-            k_gdn_qkv_z_ab_m1<<<1568, 256, 0, stream>>>(
-                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
-                w.in_proj_z.fp8, w.in_proj_z.row_scale,
-                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
-                scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr);
-        } else if (T_tot <= 8) {
-            k_gdn_qkv_z_ab_mma<1><<<800, 256, 0, stream>>>(
-                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
-                w.in_proj_z.fp8, w.in_proj_z.row_scale,
-                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
-                scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr, T_tot);
-        } else if (T_tot <= 16) {
-            k_gdn_qkv_z_ab_mma<2><<<800, 256, 0, stream>>>(
-                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
-                w.in_proj_z.fp8, w.in_proj_z.row_scale,
-                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
-                scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr, T_tot);
-        } else if (T_tot <= 32) {
-            k_gdn_qkv_z_ab_mma<4><<<800, 256, 0, stream>>>(
-                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
-                w.in_proj_z.fp8, w.in_proj_z.row_scale,
-                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
-                scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr, T_tot);
-        } else {
-            k_gdn_qkv_z_ab_mma<8><<<800, 256, 0, stream>>>(
-                w.in_proj_qkv.fp8, w.in_proj_qkv.row_scale,
-                w.in_proj_z.fp8, w.in_proj_z.row_scale,
-                w.in_proj_a, w.in_proj_b, x_in, w.A_log, w.dt_bias,
-                scratch_qkv_raw, scratch_z, scratch_a, scratch_b, nullptr, nullptr, T_tot);
-        }
+        dispatch_gdn_qkv_z_ab(w, x_in, scratch_qkv_raw, scratch_z, scratch_a, scratch_b,
+                              nullptr, nullptr, fp8_scratch, T_tot, stream);
     } else {
         const bool pad16_ws = (out_deferred_scale != nullptr);
         Fp8QuantAct qx{};
