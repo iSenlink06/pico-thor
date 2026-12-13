@@ -231,7 +231,7 @@ if [[ -x "$ROOT_DIR/cuda13/rt/bin/nvcc" ]]; then
 fi
 echo ""
 echo "Next steps:"
-echo "  1) Verify 77 sm_110a kernels (zero env vars required):"
+echo "  1) Verify 79 sm_110a kernels (zero env vars required):"
 echo "       ./build/pico-qwen4 --test-kernels"
 if [[ -x "$ROOT_DIR/cuda13/rt/bin/nvcc" ]]; then
     echo "  2) Optional rebuild from source:"
