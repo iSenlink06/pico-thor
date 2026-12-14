@@ -1711,7 +1711,15 @@ static inline int dense_n64_mode() {
 static inline int lmhead_n128_mode() {
     static const int m = []() {
         const char* e = std::getenv("PICO_LMHEAD_N128");
-        return e ? std::atoi(e) : 1; // 1=enabled for M>=12 (0 reg regression on M<=8!), 0=legacy splitk
+        return e ? std::atoi(e) : 1; // 1=enabled for M>=12 (target) / M>=1 (DFlash2 topk16), 0=legacy splitk
+    }();
+    return m;
+}
+
+static inline int lmhead_top16_min_m() {
+    static const int m = []() {
+        const char* e = std::getenv("PICO_LMHEAD_TOP16_MINM");
+        return e ? std::atoi(e) : 1; // P1: fuse M=7 solo DFlash2 top-16 (eliminates 6.95 MiB DRAM logits round-trip!)
     }();
     return m;
 }
@@ -1850,7 +1858,8 @@ k_fp8_lmhead_mma_n128(const uint8_t* __restrict__ W,
                       const __half* X_f16,
                       float* __restrict__ out_v,
                       int32_t* __restrict__ out_i,
-                      int M, int N, int K) {
+                      int M, int N, int K,
+                      const DraftVocabPlan* d_vocab_plan = nullptr) {
     const int bid  = (int)blockIdx.x;
     const int tx   = (int)threadIdx.x;
     const int wid  = tx >> 5;   // 0..7 -> 16 rows/warp = 128 rows/CTA
@@ -1861,8 +1870,36 @@ k_fp8_lmhead_mma_n128(const uint8_t* __restrict__ W,
     const int m1   = m0 + 1;
     const int n_tiles = (N + 127) >> 7;
 
-    if (bid < n_tiles && tid == 0) {
-        const int r0 = bid * 128 + wid * 16 + gid;
+    int lead0_t = n_tiles, mid_beg_t = 0, mid_t = 0, tail_beg_t = n_tiles, tail_t = 0;
+    int eff_tiles = n_tiles;
+    if constexpr (EPILOGUE == 1) {
+        if (d_vocab_plan != nullptr) {
+            lead0_t    = min(n_tiles, max(0, d_vocab_plan->lead0_tiles));
+            mid_beg_t  = d_vocab_plan->mid_beg_tile;
+            mid_t      = max(0, d_vocab_plan->mid_tiles);
+            tail_beg_t = d_vocab_plan->tail_beg_tile;
+            tail_t     = max(0, d_vocab_plan->tail_tiles);
+            eff_tiles  = lead0_t + mid_t + tail_t;
+            if (eff_tiles <= 0 || eff_tiles > n_tiles) {
+                lead0_t = n_tiles; mid_t = 0; tail_t = 0; eff_tiles = n_tiles;
+            }
+        }
+    }
+    auto map_tile = [&](int idx) -> int {
+        if constexpr (EPILOGUE == 1) {
+            if (d_vocab_plan != nullptr) {
+                if (idx < lead0_t) return idx;
+                idx -= lead0_t;
+                if (idx < mid_t) return mid_beg_t + idx;
+                idx -= mid_t;
+                return tail_beg_t + idx;
+            }
+        }
+        return idx;
+    };
+
+    if (bid < eff_tiles && tid == 0) {
+        const int r0 = map_tile(bid) * 128 + wid * 16 + gid;
         if (r0 < N)     pdl_prefetch_l2(W + (size_t)r0 * K);
         if (r0 + 8 < N) pdl_prefetch_l2(W + (size_t)(r0 + 8) * K);
     }
@@ -1911,8 +1948,8 @@ k_fp8_lmhead_mma_n128(const uint8_t* __restrict__ W,
     constexpr int kLoadTotalU4 = M_TILES * 8 * 16; // 16 uint4s (128 halfs) per row of X_f16
     bool need_pre_x_sync = false;
 
-    for (int tile_idx = bid; tile_idx < n_tiles; tile_idx += kLmPersistBlocks) {
-        const int tile_n = tile_idx * 128;
+    for (int tile_idx = bid; tile_idx < eff_tiles; tile_idx += kLmPersistBlocks) {
+        const int tile_n = map_tile(tile_idx) * 128;
         const int row0   = tile_n + wid * 16 + gid;
         const int row1   = row0 + 8;
         const uint8_t* W0_b = (row0 < N) ? (W + (size_t)row0 * K) : nullptr;
@@ -2227,7 +2264,8 @@ static inline void launch_fp8_lmhead_n128(const uint8_t* W, const float* sc,
                                           const __nv_bfloat16* X,
                                           float* out_v, int32_t* out_i,
                                           int M, int N, int K,
-                                          __nv_bfloat16* fp8_scratch, cudaStream_t st) {
+                                          __nv_bfloat16* fp8_scratch, cudaStream_t st,
+                                          const DraftVocabPlan* d_vocab_plan = nullptr) {
     static const bool lm_pdl_reg = []() {
         pdl_register(k_fp8_lmhead_m1_argmax_v8, 4);
         pdl_register(k_fp8_lmhead_mma_n128<1, 0>, 4); pdl_register(k_fp8_lmhead_mma_n128<2, 0>, 4);
@@ -2248,12 +2286,13 @@ static inline void launch_fp8_lmhead_n128(const uint8_t* W, const float* sc,
     __half* X_f16 = reinterpret_cast<__half*>(fp8_scratch);
     const int n_u4 = (M * K) >> 3;
     k_dense_bf16_to_f16_clamped<<<(n_u4 + 255) / 256, 256, 0, st>>>(X, X_f16, n_u4);
-    if (M <= 8)       k_fp8_lmhead_mma_n128<1, EPILOGUE><<<kLmPersistBlocks, 256, 0, st>>>(W, sc, X_f16, out_v, out_i, M, N, K);
-    else if (M <= 16) k_fp8_lmhead_mma_n128<2, EPILOGUE><<<kLmPersistBlocks, 256, 0, st>>>(W, sc, X_f16, out_v, out_i, M, N, K);
-    else if (M <= 32) k_fp8_lmhead_mma_n128<4, EPILOGUE><<<kLmPersistBlocks, 256, 0, st>>>(W, sc, X_f16, out_v, out_i, M, N, K);
-    else if (M <= 40) k_fp8_lmhead_mma_n128<5, EPILOGUE><<<kLmPersistBlocks, 256, 0, st>>>(W, sc, X_f16, out_v, out_i, M, N, K);
-    else if (M <= 48) k_fp8_lmhead_mma_n128<6, EPILOGUE><<<kLmPersistBlocks, 256, 0, st>>>(W, sc, X_f16, out_v, out_i, M, N, K);
-    else              k_fp8_lmhead_mma_n128<8, EPILOGUE><<<kLmPersistBlocks, 256, 0, st>>>(W, sc, X_f16, out_v, out_i, M, N, K);
+    const DraftVocabPlan* vp = (EPILOGUE == 1) ? d_vocab_plan : nullptr;
+    if (M <= 8)       k_fp8_lmhead_mma_n128<1, EPILOGUE><<<kLmPersistBlocks, 256, 0, st>>>(W, sc, X_f16, out_v, out_i, M, N, K, vp);
+    else if (M <= 16) k_fp8_lmhead_mma_n128<2, EPILOGUE><<<kLmPersistBlocks, 256, 0, st>>>(W, sc, X_f16, out_v, out_i, M, N, K, vp);
+    else if (M <= 32) k_fp8_lmhead_mma_n128<4, EPILOGUE><<<kLmPersistBlocks, 256, 0, st>>>(W, sc, X_f16, out_v, out_i, M, N, K, vp);
+    else if (M <= 40) k_fp8_lmhead_mma_n128<5, EPILOGUE><<<kLmPersistBlocks, 256, 0, st>>>(W, sc, X_f16, out_v, out_i, M, N, K, vp);
+    else if (M <= 48) k_fp8_lmhead_mma_n128<6, EPILOGUE><<<kLmPersistBlocks, 256, 0, st>>>(W, sc, X_f16, out_v, out_i, M, N, K, vp);
+    else              k_fp8_lmhead_mma_n128<8, EPILOGUE><<<kLmPersistBlocks, 256, 0, st>>>(W, sc, X_f16, out_v, out_i, M, N, K, vp);
 }
 
 // ============================================================================
@@ -6209,15 +6248,16 @@ void lm_head_topk16_f32(cublasHandle_t cublas,
                         float* fallback_logits,
                         int M,
                         __nv_bfloat16* fp8_scratch,
-                        cudaStream_t stream) {
+                        cudaStream_t stream,
+                        const DraftVocabPlan* d_vocab_plan) {
     if (M <= 0) return;
     if (lmhead_n128_mode() > 0 && lm_head.dtype == DenseDType::FP8 &&
-        M >= 12 && M <= 64 && lm_head.N >= 4096 && ((lm_head.K % 128) == 0) &&
+        M >= lmhead_top16_min_m() && M <= 64 && lm_head.N >= 4096 && ((lm_head.K % 128) == 0) &&
         fp8_scratch != nullptr &&
         reinterpret_cast<const void*>(X) != reinterpret_cast<const void*>(fp8_scratch) &&
         ((reinterpret_cast<uintptr_t>(lm_head.fp8) & 31u) == 0u)) {
         launch_fp8_lmhead_n128<1>(lm_head.fp8, lm_head.row_scale, X, tmp_vals, tmp_ids,
-                                  M, lm_head.N, lm_head.K, fp8_scratch, stream);
+                                  M, lm_head.N, lm_head.K, fp8_scratch, stream, d_vocab_plan);
         k_topk_stage2_56<16, 16><<<M, 64, 0, stream>>>(tmp_vals, tmp_ids, out_ids, out_vals, 16, nullptr);
         return;
     }

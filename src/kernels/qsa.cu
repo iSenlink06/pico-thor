@@ -19695,7 +19695,7 @@ __global__ void k_qsa_prep_tree_batch(__nv_bfloat16* q_gate,
         const int n_node_g = (pos_t + 1) >> 2;
         if (n_node_g <= n_past_g) return;
 
-        __shared__ int sm_path[kDfBlock];
+        __shared__ int sm_path[kMaxTreeNodes];
         __shared__ float sm_mean[128], sm_red[4];
         if (d == 0) {
             int cur = t;
@@ -19710,7 +19710,7 @@ __global__ void k_qsa_prep_tree_batch(__nv_bfloat16* q_gate,
         const int tail_base_pos = pos0 - old_tail;
         const float wn = (d < 128) ? (1.0f + bf16_to_f32(__ldg(w_iknorm + d))) : 0.0f;
 
-        for (int dg = 0; dg < n_node_g - n_past_g && dg < 2; ++dg) {
+        for (int dg = 0; dg < n_node_g - n_past_g && dg < 4; ++dg) {
             const int g = n_past_g + dg;
             const int g_pos = g << 2;
             float m = 0.0f;
@@ -19740,7 +19740,7 @@ __global__ void k_qsa_prep_tree_batch(__nv_bfloat16* q_gate,
             __syncthreads();
             if (d < 128) sm_mean[d] = m * sm_red[0] * wn;
             __syncthreads();
-            __nv_bfloat16* dst = tkv.idx_k_comp + ((size_t)g_node * 2 + dg) * 128;
+            __nv_bfloat16* dst = tkv.idx_k_comp + ((size_t)g_node * 4 + dg) * 128;
             if (d < 32) {
                 float x0 = sm_mean[d], x1 = sm_mean[d + 32];
                 apply_rope64_pair(x0, x1, g_pos + rdelta, d);
@@ -19874,7 +19874,7 @@ __global__ void k_qsa_idx_score_tree_mma_batch(const __nv_bfloat16* __restrict__
     const int b = blockIdx.y;
     const int pos0 = meta->pos_start[b];
     const int n_past_g = pos0 >> 2;
-    const int max_g    = (pos0 + kDfBlock) >> 2;
+    const int max_g    = (pos0 + kMaxTreeNodes) >> 2;
     if (max_g <= kIdxTopBlocks) return;
     pdl_wait();
 
@@ -19886,7 +19886,7 @@ __global__ void k_qsa_idx_score_tree_mma_batch(const __nv_bfloat16* __restrict__
 
     qsa_idx_score_smallt_v8_body<MAX_MT>(iqk_b, idx_k_comp, scores_buf, n_past_g, row_stride, blk);
 
-    // Block 0 scores the 0..2 path-specific newly-completed groups g in [n_past_g .. max_g - 1]
+    // Block 0 scores the 0..4 path-specific newly-completed groups g in [n_past_g .. max_g - 1]
     if (blockIdx.x == 0 && max_g > n_past_g) {
         const int wid  = threadIdx.x >> 5;
         const int lane = threadIdx.x & 31;
@@ -19894,9 +19894,9 @@ __global__ void k_qsa_idx_score_tree_mma_batch(const __nv_bfloat16* __restrict__
         __shared__ float sm_hsum[4];
         for (int t = 0; t < blk; ++t) {
             const int n_node_g = (pos0 + (int)meta->tree_depth[b][t] + 1) >> 2;
-            for (int dg = 0; dg < n_node_g - n_past_g && dg < 2; ++dg) {
+            for (int dg = 0; dg < n_node_g - n_past_g && dg < 4; ++dg) {
                 const __nv_bfloat16* qp = iqk_b + (size_t)t * kIdxProjDim + (size_t)wid * 128 + lane * 4;
-                const __nv_bfloat16* kp = tkv.idx_k_comp + ((size_t)(b * blk + t) * 2 + dg) * 128 + lane * 4;
+                const __nv_bfloat16* kp = tkv.idx_k_comp + ((size_t)(b * blk + t) * 4 + dg) * 128 + lane * 4;
                 const uint2 qu = __ldg(reinterpret_cast<const uint2*>(qp));
                 const uint2 ku = __ldg(reinterpret_cast<const uint2*>(kp));
                 const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&qu);
@@ -19924,7 +19924,7 @@ __global__ void k_qsa_idx_topk_tree_batch_v2(const float* scores_base,
     const int t = blockIdx.x;
     const int b = blockIdx.y;
     const int pos0 = meta->pos_start[b];
-    const int max_g    = (pos0 + kDfBlock) >> 2;
+    const int max_g    = (pos0 + kMaxTreeNodes) >> 2;
     const int row_stride = (max_g + 7) & ~7;
     const int n_groups = (pos0 + (int)meta->tree_depth[b][t] + 1) >> 2;
     if (n_groups <= kIdxTopBlocks) return;
@@ -19941,7 +19941,7 @@ __global__ void k_qsa_build_union_tree_batch(const int32_t* __restrict__ topk_gr
     const int b = blockIdx.x;
     const int pos0 = meta->pos_start[b];
     const int n_past_g = pos0 >> 2;
-    const int max_g    = (pos0 + kDfBlock) >> 2;
+    const int max_g    = (pos0 + kMaxTreeNodes) >> 2;
 
     uint8_t*  ub           = union_base + (size_t)b * kQsaTreeUnionSlotBytes;
     int32_t*  union_blocks = reinterpret_cast<int32_t*>(ub);
@@ -19951,7 +19951,7 @@ __global__ void k_qsa_build_union_tree_batch(const int32_t* __restrict__ topk_gr
 
     if (max_g <= kIdxTopBlocks) {
         if (threadIdx.x == 0) *union_cnt = 0;
-        if (threadIdx.x < blk) tree_grp_sel[threadIdx.x] = 0x7u;
+        if (threadIdx.x < blk) tree_grp_sel[threadIdx.x] = 0x1fu;
         return;
     }
 
@@ -19968,10 +19968,10 @@ __global__ void k_qsa_build_union_tree_batch(const int32_t* __restrict__ topk_gr
             const int n_comp_t = (pos0 + (int)meta->tree_depth[b][threadIdx.x] + 1) >> 2;
             uint32_t sel = 0u;
             if (n_comp_t <= kIdxTopBlocks) {
-                sel = 0x7u;
+                sel = 0x1fu;
             } else {
                 // Any group g >= n_comp_t is the incomplete tail for node t -> ALWAYS attended!
-                for (int dg = 0; dg < 3; ++dg) {
+                for (int dg = 0; dg < 5; ++dg) {
                     if (n_past_g + dg >= n_comp_t) sel |= (1u << dg);
                 }
             }
@@ -20000,7 +20000,7 @@ __global__ void k_qsa_build_union_tree_batch(const int32_t* __restrict__ topk_gr
                 }
             } else {
                 const int dg = blki - n_past_g;
-                if (dg >= 0 && dg < 3) atomicOr(&sm_grp_sel[t], 1u << dg);
+                if (dg >= 0 && dg < 5) atomicOr(&sm_grp_sel[t], 1u << dg);
             }
         }
     }

@@ -7,11 +7,12 @@
 
 namespace pico {
 
-// Compact packed DDTree output per slot (96 bytes/slot -> single tiny D2H memcpy!)
+// Compact packed DDTree output per slot (160 bytes/slot -> single tiny D2H memcpy!)
 struct DfTreePack {
-    int32_t tok[kMaxTreeNodes];    // [0] = anchor_token, [1..N-1] = selected draft tree tokens
-    int8_t  parent[kMaxTreeNodes]; // [0] = -1, [1..N-1] = parent node index in 0..i-1
-    uint8_t depth[kMaxTreeNodes];  // [0] = 0,  [1..N-1] = depth in 1..7
+    int32_t tok[kMaxTreeNodes];       // [0] = anchor_token, [1..N-1] = selected draft tree tokens
+    int8_t  parent[kMaxTreeNodes];    // [0] = -1, [1..N-1] = parent node index in 0..i-1
+    uint8_t depth[kMaxTreeNodes];     // [0] = 0,  [1..N-1] = depth in 1..15 (DFlash2<=7, fused Lookup<=15!)
+    float   node_prob[kMaxTreeNodes]; // [0] = 1.0, [1..N-1] = exact joint acceptance prob exp(sm_logp)
 };
 
 struct DFlash2Workspace {
@@ -71,7 +72,7 @@ void dflash2_materialize_ctx_kv_batch(cublasHandle_t cublas,
                                       const int* h_pos_starts,              // [B]
                                       const int* h_n_toks,                  // [B]
                                       cudaStream_t stream,
-                                      const uint8_t h_commit_paths[][kDfBlock] = nullptr);
+                                      const uint8_t h_commit_paths[][kMaxTreeNodes] = nullptr);
 
 // Run 5-layer DFlash2 forward + Target lm_head Top-16 + Rank-256 CandidateSelector walk
 // to draft 7 tokens [draft_out[0..6]] given anchor_token at position pos_anchor!

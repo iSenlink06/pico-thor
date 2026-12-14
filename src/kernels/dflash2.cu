@@ -1340,9 +1340,10 @@ __global__ void k_df_ddtree_build_batch(const __nv_bfloat16* __restrict__ pred_c
     }
 
     if (threadIdx.x < tree_N) {
-        tree_out[b].tok[threadIdx.x]    = sm_tok[threadIdx.x];
-        tree_out[b].parent[threadIdx.x] = sm_parent[threadIdx.x];
-        tree_out[b].depth[threadIdx.x]  = sm_depth[threadIdx.x];
+        tree_out[b].tok[threadIdx.x]       = sm_tok[threadIdx.x];
+        tree_out[b].parent[threadIdx.x]    = sm_parent[threadIdx.x];
+        tree_out[b].depth[threadIdx.x]     = sm_depth[threadIdx.x];
+        tree_out[b].node_prob[threadIdx.x] = (threadIdx.x == 0) ? 1.0f : expf(sm_logp[threadIdx.x]);
     }
 }
 
@@ -1390,7 +1391,7 @@ void dflash2_materialize_ctx_kv_batch(cublasHandle_t cublas,
                                       const int* h_pos_starts,
                                       const int* h_n_toks,
                                       cudaStream_t stream,
-                                      const uint8_t h_commit_paths[][kDfBlock]) {
+                                      const uint8_t h_commit_paths[][kMaxTreeNodes]) {
     if (!df.loaded || B <= 0) return;
     if (B == 1 && !h_commit_paths) {
         dflash2_materialize_ctx_kv(
@@ -1542,7 +1543,8 @@ void dflash2_draft_block(cublasHandle_t cublas,
 
     // 4) Fused Persistent N_TILE=128 Target lm_head -> exact global top-16 candidates (0 DRAM logits!)
     lm_head_topk16_f32(cublas, target_lm_head, pred_h, ws.cand_ids, ws.unary_vals,
-                       ws.topk_tmp_v, ws.topk_tmp_i, ws.logits_f32, kDfDrafts, fp8_scratch, stream);
+                       ws.topk_tmp_v, ws.topk_tmp_i, ws.logits_f32, kDfDrafts, fp8_scratch, stream,
+                       d_meta ? &d_meta->df_vocab : nullptr);
 
     // 5) CandidateSelector hidden projection + single-block sequential walk
     bf16_linear(cublas, df.sel_hidden_proj, pred_h, ws.sel_h, kDfDrafts, kDfSelRank, kHidden, stream, false);
@@ -1641,7 +1643,8 @@ void dflash2_draft_batch(cublasHandle_t cublas,
     k_df_pack_pred_h<<<P_tot, 256, 0, stream>>>(ws.normed, ws.proj_out);
 
     lm_head_topk16_f32(cublas, target_lm_head, ws.proj_out, ws.cand_ids, ws.unary_vals,
-                       ws.topk_tmp_v, ws.topk_tmp_i, ws.logits_f32, P_tot, fp8_scratch, stream);
+                       ws.topk_tmp_v, ws.topk_tmp_i, ws.logits_f32, P_tot, fp8_scratch, stream,
+                       nullptr);
 
     bf16_linear(cublas, df.sel_hidden_proj, ws.proj_out, ws.sel_h, P_tot, kDfSelRank, kHidden, stream, false);
     bool any_stoch = false;
@@ -1727,7 +1730,8 @@ void dflash2_draft_batch_meta(cublasHandle_t cublas,
     k_df_pack_pred_h_blk<<<P_tot, 256, 0, stream>>>(ws.normed, ws.proj_out, blk);
 
     lm_head_topk16_f32(cublas, target_lm_head, ws.proj_out, ws.cand_ids, ws.unary_vals,
-                       ws.topk_tmp_v, ws.topk_tmp_i, ws.logits_f32, P_tot, fp8_scratch, stream);
+                       ws.topk_tmp_v, ws.topk_tmp_i, ws.logits_f32, P_tot, fp8_scratch, stream,
+                       d_meta ? &d_meta->df_vocab : nullptr);
 
     bf16_linear(cublas, df.sel_hidden_proj, ws.proj_out, ws.sel_h, P_tot, kDfSelRank, kHidden, stream, false);
     if (tree_N >= 2 && tree_N <= kMaxTreeNodes) {

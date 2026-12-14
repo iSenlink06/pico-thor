@@ -94,5 +94,9 @@ test-antiloop: dirs $(SRC_DIR)/antiloop.hpp tests/test_antiloop.cpp
 	$(CXX) $(CXXFLAGS) -I$(SRC_DIR) tests/test_antiloop.cpp -o $(BUILD_DIR)/test_antiloop
 	./$(BUILD_DIR)/test_antiloop
 
+# Host-only unit test for P1 Draft Vocab + P2 Suffix Automaton + P3 Expected-Gain Dynamic Tree Width
+test-spec-tree: dirs $(SRC_DIR)/spec_tree.hpp tests/test_spec_tree.cpp
+	$(CXX) $(CXXFLAGS) -I$(SRC_DIR) tests/test_spec_tree.cpp -o $(BUILD_DIR)/test_spec_tree
+	./$(BUILD_DIR)/test_spec_tree
 clean:
 	rm -rf $(BUILD_DIR)

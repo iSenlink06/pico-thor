@@ -8,6 +8,7 @@
 #include <cuda_fp8.h>
 #include <cublas_v2.h>
 #include <cublasLt.h>
+#include "spec_tree.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -175,7 +176,7 @@ struct QsaTreeKvBuf {
     __half*        v_scale    = nullptr; // [kMaxVerifyToks, 2]
     __nv_bfloat16* k_bf16     = nullptr; // [kMaxVerifyToks, 2, 256]
     __nv_bfloat16* v_bf16     = nullptr; // [kMaxVerifyToks, 2, 256]
-    __nv_bfloat16* idx_k_comp = nullptr; // [kMaxVerifyToks, 2, 128] (up to 2 newly-completed groups along node path!)
+    __nv_bfloat16* idx_k_comp = nullptr; // [kMaxVerifyToks, 4, 128] (up to 4 newly-completed groups along depth<=15 path!)
     __nv_bfloat16* idx_k_raw  = nullptr; // [kMaxVerifyToks, 128]    (raw uncompacted idx K for accepted-path commit!)
 };
 
@@ -194,6 +195,7 @@ struct StepMeta {
     float   temperature;
     int32_t rope_delta;  // M-RoPE offset (0 for pure text; negative after images)
     int32_t gdn_pending; // 0..kDfBlock-1: deferred GDN state steps pending in gdn_traces_[slot]
+    DraftVocabPlan df_vocab; // P1: dynamic draft-only vocab subset (0 extra VRAM, target always full 248K!)
 };
 
 // GPU speculative verify / sampling result per active slot (8 bytes/slot -> 32 bytes total D2H!)
@@ -241,8 +243,9 @@ struct BatchStepMeta {
     uint16_t tree_anc_mask[kMaxSlots][kMaxTreeNodes];    // bit j set iff j is ancestor of i or j == i
     int8_t   tree_gdn_tap[kMaxSlots][kMaxTreeNodes][4];  // k=0..3 -> -3..-1 conv_state, 0..N-1 node idx
     int8_t   tree_ple_tap[kMaxSlots][kMaxTreeNodes][4];  // k=0..3 -> -9..-1 conv_state, 0..N-1 node idx
-    uint8_t  commit_path[kMaxSlots][kDfBlock];           // accepted path node indices [0..n_commit-1]
+    uint8_t  commit_path[kMaxSlots][kMaxTreeNodes];      // accepted path node indices [0..n_commit-1] (up to 16!)
     QsaTreeKvBuf qsa_tree_kv[kQsaLayers];
+    DraftVocabPlan df_vocab;                             // P1: dynamic draft-only vocab subset (target always full 248K!)
 
     // Per-slot persistent state pointers (indexed by batch lane b in 0..B-1)
     float*         gdn_S[kGdnLayers][kMaxSlots];

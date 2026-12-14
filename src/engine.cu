@@ -174,6 +174,76 @@ inline float ddtree_greedy_temp(int tree_N) {
     return (tree_N <= 4) ? 0.70f : 1.25f;
 }
 
+inline int df2_vocab_mode() {
+    static const int m = []() {
+        const char* e = std::getenv("PICO_DF2_VOCAB");
+        return (e && e[0]) ? std::atoi(e) : 2; // 0=full 248K, 1=Splash 3-tier, 2=5-tier Ultra (default), 3=32K-start
+    }();
+    return m;
+}
+
+inline bool suffix_lookup_enabled() {
+    static const int en = []() {
+        const char* e = std::getenv("PICO_SUFFIX_LOOKUP");
+        return (e && e[0]) ? (std::atoi(e) != 0 ? 1 : 0) : 1; // default ON (P2)
+    }();
+    return en != 0;
+}
+
+inline bool spec_tree_dyn_enabled() {
+    static const int en = []() {
+        const char* e = std::getenv("PICO_SPEC_TREE_DYN");
+        return (e && e[0]) ? (std::atoi(e) != 0 ? 1 : 0) : 1; // default ON (P3)
+    }();
+    return en != 0;
+}
+
+inline int df2_draft_build_N(int B, int min_headroom) {
+    const int mode = ddtree_mode();
+    if (mode <= 0 || min_headroom < 4) return 0;
+    const int max_n = std::min(kMaxTreeNodes, kMaxVerifyToks / std::max(1, B));
+    // DFlash2 itself has depth <= 7 (kDfBlock=8): build 8 nodes so non-matching turns never pay the
+    // M>8 (B=1) or M>32 (B=4) verify cliff; P2 Suffix Automaton expands past 8 up to df2_max_fuse_N!
+    int want = (mode > 1) ? mode : 8;
+    want = std::min(want, max_n);
+    static constexpr int kAllowed[6] = {16, 12, 10, 8, 6, 4};
+    for (int a : kAllowed) if (a <= want) return a;
+    return 0;
+}
+
+inline int df2_max_fuse_N(int B, int min_headroom) {
+    const int mode = ddtree_mode();
+    if (mode <= 0 || min_headroom < 4) return 0;
+    const int max_n = std::min(kMaxTreeNodes, kMaxVerifyToks / std::max(1, B));
+    int want = (mode > 1) ? mode : ((B <= 4) ? 16 : (B <= 6 ? 10 : 8));
+    want = std::min(want, max_n);
+    static constexpr int kAllowed[6] = {16, 12, 10, 8, 6, 4};
+    for (int a : kAllowed) if (a <= want) return a;
+    return 0;
+}
+
+inline SpecTreePackView pack_to_spec_view(const DfTreePack& tp) {
+    SpecTreePackView sv{};
+    for (int i = 0; i < kMaxTreeNodes; ++i) {
+        sv.tok[i]       = tp.tok[i];
+        sv.parent[i]    = tp.parent[i];
+        sv.depth[i]     = tp.depth[i];
+        sv.node_prob[i] = tp.node_prob[i];
+    }
+    return sv;
+}
+
+inline void spec_view_to_pack(const SpecTreePackView& sv, int N, DfTreePack& out) {
+    out = DfTreePack{};
+    const int lim = std::min(N, kMaxTreeNodes);
+    for (int i = 0; i < lim; ++i) {
+        out.tok[i]       = sv.tok[i];
+        out.parent[i]    = sv.parent[i];
+        out.depth[i]     = sv.depth[i];
+        out.node_prob[i] = sv.node_prob[i];
+    }
+}
+
 inline int pick_ddtree_N(int B, int min_headroom, float mean_al = 4.0f) {
     const int mode = ddtree_mode();
     if (mode <= 0) return 0;
@@ -229,16 +299,16 @@ inline void fill_tree_topology_meta(BatchStepMeta& m, int b, const DfTreePack& t
     }
 }
 
-// Unified 100% lossless DDTree walk (identical for greedy & target-sampled stochastic!)
+// Unified 100% lossless DDTree walk (identical for greedy & target-sampled stochastic, supports depth<=15!)
 inline void walk_ddtree_accept(const DfTreePack& tp, int N, const int32_t* sampled_ids,
                                int& out_n_accept, int32_t& out_bonus_tok,
-                               uint8_t out_path[kDfBlock], int32_t out_committed_toks[kDfBlock]) {
+                               uint8_t out_path[kMaxTreeNodes], int32_t out_committed_toks[kMaxTreeNodes]) {
     int cur = 0;
     int n_acc = 0;
     out_path[0] = 0;
     out_committed_toks[0] = tp.tok[0];
     int32_t bonus = sampled_ids[0];
-    while (n_acc < kDfDrafts) {
+    while (n_acc < kMaxTreeNodes - 1) {
         const int32_t want = sampled_ids[cur];
         int next_node = -1;
         for (int j = cur + 1; j < N; ++j) {
@@ -771,7 +841,7 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
         } else {
             per_ql += align256(kv_elems * 2) * 2;
         }
-        per_ql += align256((size_t)kMaxVerifyToks * 2 * kIdxHeadDim * 2); // idx_k_comp [64, 2, 128]
+        per_ql += align256((size_t)kMaxVerifyToks * 4 * kIdxHeadDim * 2); // idx_k_comp [64, 4, 128] (depth<=15!)
         per_ql += align256((size_t)kMaxVerifyToks * kIdxHeadDim * 2);     // idx_k_raw  [64, 128]
         ws_qsa_tree_kv_.alloc(per_ql * kQsaLayers);
         uint8_t* base = ws_qsa_tree_kv_.as<uint8_t>();
@@ -787,7 +857,7 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
                 tk.k_bf16  = reinterpret_cast<__nv_bfloat16*>(p); p += align256(kv_elems * 2);
                 tk.v_bf16  = reinterpret_cast<__nv_bfloat16*>(p); p += align256(kv_elems * 2);
             }
-            tk.idx_k_comp = reinterpret_cast<__nv_bfloat16*>(p); p += align256((size_t)kMaxVerifyToks * 2 * kIdxHeadDim * 2);
+            tk.idx_k_comp = reinterpret_cast<__nv_bfloat16*>(p); p += align256((size_t)kMaxVerifyToks * 4 * kIdxHeadDim * 2);
             tk.idx_k_raw  = reinterpret_cast<__nv_bfloat16*>(p);
         }
     }
@@ -1390,6 +1460,7 @@ void Engine::launch_df2_draft_graph(int slot_id, int32_t anchor, int pos_anchor,
     h_step_meta_->pos_start    = pos_anchor;
     h_step_meta_->anchor_token = anchor;
     h_step_meta_->temperature  = temperature;
+    h_step_meta_->df_vocab     = make_draft_vocab_full();
     CUDA_CHECK(cudaMemcpyAsync(d_step_meta_.ptr, h_step_meta_, sizeof(StepMeta),
                                cudaMemcpyHostToDevice, stream_main_));
     if (!greedy && h_uniforms) {
@@ -1419,7 +1490,8 @@ void Engine::launch_df2_draft_graph(int slot_id, int32_t anchor, int pos_anchor,
 
 void Engine::fill_batch_meta_pointers(BatchStepMeta& m, int B, const int* slot_ids,
                                       bool is_tree, int tree_N) const {
-    m.is_tree = is_tree ? 1 : 0;
+    m.is_tree  = is_tree ? 1 : 0;
+    m.df_vocab = make_draft_vocab_full();
     for (int qi = 0; qi < kQsaLayers; ++qi) {
         m.qsa_tree_kv[qi] = qsa_tree_kv_[qi];
     }
@@ -1940,14 +2012,14 @@ void Engine::launch_df2_tree_batch_graph(int B, int tree_N) {
 
 void Engine::commit_verify_states_batch_meta(int B, const int* slot_ids, const int* pos_starts,
                                              const int* n_commits, int verify_blk, cudaStream_t stream,
-                                             bool is_tree, const uint8_t commit_paths[][kDfBlock]) {
+                                             bool is_tree, const uint8_t commit_paths[][kMaxTreeNodes]) {
     if (B <= 0) return;
     fill_batch_meta_pointers(*h_commit_meta_, B, slot_ids, is_tree, is_tree ? verify_blk : 0);
     for (int b = 0; b < B; ++b) {
         h_commit_meta_->pos_start[b] = pos_starts[b];
         h_commit_meta_->n_commit[b]  = n_commits[b];
         if (is_tree && commit_paths) {
-            std::memcpy(h_commit_meta_->commit_path[b], commit_paths[b], kDfBlock);
+            std::memcpy(h_commit_meta_->commit_path[b], commit_paths[b], kMaxTreeNodes);
         }
     }
     CUDA_CHECK(cudaMemcpyAsync(d_commit_meta_.ptr, h_commit_meta_, sizeof(BatchStepMeta),
@@ -2943,20 +3015,39 @@ GenerateStats Engine::generate_one(int slot_id,
     } else if (ddtree_mode() > 0 && slot.seq_len + kDfBlock < cfg_.max_context) {
         const bool greedy = (params.temperature <= 0.0f);
         const int k_eff = (params.top_k > 0 && params.top_k <= kMaxSampleTopK) ? params.top_k : kMaxSampleTopK;
-        const int tree_N = pick_ddtree_N(1, cfg_.max_context - 1 - slot.seq_len);
+        const bool use_dyn = (ddtree_mode() == 1 && spec_tree_dyn_enabled());
+        const bool use_lkp = suffix_lookup_enabled();
+        DraftVocabWindow vocab_win;
+        vocab_win.push_prompt_tail(prompt_ids.data(), (int)prompt_ids.size());
+        vocab_win.push(slot.pending_token);
+        SuffixLookupIndex lookup_idx;
+        LookupAcceptanceModel lookup_model;
+        LookupTraceMeta lookup_trace{};
+        if (use_lkp) {
+            lookup_idx.init_from_prompt(prompt_ids.data(), (int)prompt_ids.size());
+            lookup_idx.append_token(slot.pending_token);
+        }
+
         DfTreePack h_tp{};
         int32_t h_sampled[kMaxTreeNodes] = {};
-        uint8_t commit_path[1][kDfBlock] = {};
-        int32_t committed_toks[kDfBlock] = {};
+        uint8_t commit_path[1][kMaxTreeNodes] = {};
+        int32_t committed_toks[kMaxTreeNodes] = {};
         bool    commit_pending = false;
+        int     cur_draft_N = 0;
 
         auto kick_tree_draft = [&]() {
-            fill_batch_meta_pointers(*h_batch_meta_, 1, &slot_id, /*is_tree=*/true, tree_N);
+            const int hr = cfg_.max_context - 1 - slot.seq_len;
+            cur_draft_N = use_dyn ? df2_draft_build_N(1, hr) : pick_ddtree_N(1, hr);
+            if (cur_draft_N < 4) cur_draft_N = 4;
+            fill_batch_meta_pointers(*h_batch_meta_, 1, &slot_id, /*is_tree=*/true, cur_draft_N);
+            const DraftVocabWindow* wp[1] = {&vocab_win};
+            int32_t a0[1] = {slot.pending_token};
+            h_batch_meta_->df_vocab        = select_batch_draft_vocab_plan(wp, a0, 1, df2_vocab_mode());
             h_batch_meta_->pos_start[0]    = slot.seq_len;
             h_batch_meta_->anchor_token[0] = slot.pending_token;
             h_batch_meta_->temperature[0]  = params.temperature;
             h_batch_meta_->greedy[0]       = greedy ? 1 : 0;
-            launch_df2_tree_batch_graph(1, tree_N);
+            launch_df2_tree_batch_graph(1, cur_draft_N);
         };
 
         kick_tree_draft();
@@ -2965,6 +3056,28 @@ GenerateStats Engine::generate_one(int slot_id,
             CUDA_CHECK(cudaMemcpyAsync(&h_tp, df2_ws_.tree_out, sizeof(DfTreePack),
                                        cudaMemcpyDeviceToHost, stream_main_));
             CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+
+            const int hr = cfg_.max_context - 1 - slot.seq_len;
+            int avail_N = cur_draft_N;
+            if (use_lkp) {
+                const int max_fuse_N = use_dyn ? df2_max_fuse_N(1, hr) : cur_draft_N;
+                const int max_d = std::min(15, std::max(1, hr - 1));
+                SpecTreePackView df_v = pack_to_spec_view(h_tp);
+                SpecTreePackView fu_v{};
+                avail_N = fuse_lookup_into_ddtree(df_v, cur_draft_N, lookup_idx, lookup_model,
+                                                  max_fuse_N, max_d, fu_v, lookup_trace);
+                spec_view_to_pack(fu_v, avail_N, h_tp);
+            } else {
+                lookup_trace.active = false;
+            }
+            int tree_N = avail_N;
+            if (use_dyn) {
+                SpecTreePackView tv = pack_to_spec_view(h_tp);
+                const SpecTreePackView* tp_arr[1] = {&tv};
+                int av_arr[1] = {avail_N};
+                tree_N = pick_dynamic_tree_width(tp_arr, av_arr, 1, hr, kMaxVerifyToks);
+                if (tree_N < 4) tree_N = std::min(avail_N, 4);
+            }
 
             if (commit_pending) {
                 CUDA_CHECK(cudaStreamWaitEvent(stream_main_, ev_commit_done_, 0));
@@ -3026,6 +3139,20 @@ GenerateStats Engine::generate_one(int slot_id,
             update_prev_tokens(slot.prev_tokens, committed_toks, n_commit);
             slot.seq_len += n_commit;
             slot.pending_token = bonus_tok;
+            {
+                int32_t obs_toks[kMaxTreeNodes];
+                for (int k = 1; k <= n_accept; ++k) obs_toks[k - 1] = committed_toks[k];
+                obs_toks[n_accept] = bonus_tok;
+                if (use_lkp && lookup_trace.active) {
+                    int m = 0;
+                    const int lim = std::min(n_commit, lookup_trace.chain_len);
+                    while (m < lim && obs_toks[m] == lookup_trace.chain[m]) ++m;
+                    lookup_model.observe(lookup_trace.match_len, lookup_trace.agree, lookup_trace.chain_len, m);
+                    lookup_trace.active = false;
+                }
+                for (int k = 0; k < n_commit; ++k) vocab_win.push(obs_toks[k]);
+                if (use_lkp) lookup_idx.append_span(obs_toks, n_commit);
+            }
 
             if (stopped || slot.seq_len + kDfBlock >= cfg_.max_context) {
                 break;
@@ -3053,6 +3180,9 @@ GenerateStats Engine::generate_one(int slot_id,
     } else {
         const bool greedy = (params.temperature <= 0.0f);
         const int k_eff = (params.top_k > 0 && params.top_k <= kMaxSampleTopK) ? params.top_k : kMaxSampleTopK;
+        DraftVocabWindow vocab_win;
+        vocab_win.push_prompt_tail(prompt_ids.data(), (int)prompt_ids.size());
+        vocab_win.push(slot.pending_token);
         int32_t h_draft[kDfDrafts];
         int32_t verify_ids[kDfBlock];
         int32_t h_argmax[kDfBlock];
@@ -3060,6 +3190,9 @@ GenerateStats Engine::generate_one(int slot_id,
 
         auto kick_draft = [&]() {
             fill_batch_meta_pointers(*h_batch_meta_, 1, &slot_id);
+            const DraftVocabWindow* wp[1] = {&vocab_win};
+            int32_t a0[1] = {slot.pending_token};
+            h_batch_meta_->df_vocab        = select_batch_draft_vocab_plan(wp, a0, 1, df2_vocab_mode());
             h_batch_meta_->pos_start[0]    = slot.seq_len;
             h_batch_meta_->anchor_token[0] = slot.pending_token;
             h_batch_meta_->temperature[0]  = params.temperature;
@@ -3163,6 +3296,8 @@ GenerateStats Engine::generate_one(int slot_id,
             update_prev_tokens(slot.prev_tokens, verify_ids, n_commit);
             slot.seq_len += n_commit;
             slot.pending_token = bonus_tok;
+            for (int k = 0; k < n_accept; ++k) vocab_win.push(h_draft[k]);
+            vocab_win.push(bonus_tok);
 
             if (stopped || slot.seq_len + kDfBlock >= cfg_.max_context) {
                 break;
@@ -3604,6 +3739,7 @@ void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cach
     s.encoded_images.clear();
     s.d_mrope_pos3.free();
     s.init_penalties();
+    s.init_spec_state(suffix_lookup_enabled());
 
     const bool use_df2 = cfg_.enable_dflash && weights_.dflash2.loaded;
     const int margin = use_df2 ? kDfBlock : 1;
@@ -4048,6 +4184,7 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
 
     slot.seq_len = L;
     slot.pending_token = first_tok;
+    s.observe_spec_tokens(&first_tok, 1);
     s.stats.completion_tokens = 1;
     s.stats.verify_steps = 1;
     s.t_dec0 = t_pf1;
@@ -4201,6 +4338,7 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
             }
             slot.pending_token = next_tok;
             s.record_pen_token(next_tok);
+            s.observe_spec_tokens(&next_tok, 1);
             s.stats.completion_tokens += 1;
             s.stats.verify_steps += 1;
             bool stopped = is_stop_token(next_tok, s.params.stop_token_ids) ||
@@ -4273,6 +4411,9 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
 
     // ------------------------------------------------------------------------
     // Path C: Static-CUDA-Graph Batched Pairwise-DDTree Speculative Decode (B*N <= 64, N in {4,6,8,10,12,16})
+    //   P1: Dynamic multi-tier draft vocab subset (zero extra VRAM, EPILOGUE=1 only)
+    //   P2: Online Suffix Automaton + Empirical-Bayes prior fused into DDTree (depth up to 15)
+    //   P3: Per-step expected-gain dynamic tree width E[tokens(N)] / cost(B, N)
     // ------------------------------------------------------------------------
     {
         int min_hr = cfg_.max_context;
@@ -4283,16 +4424,19 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
             sum_al_c += s->ema_al;
         }
         const float mean_al_c = sum_al_c / (float)B;
-        const int tree_N = pick_ddtree_N(B, min_hr, mean_al_c);
-        if (tree_N >= 4) {
+        const bool use_dyn = (ddtree_mode() == 1 && spec_tree_dyn_enabled());
+        const bool use_lkp = suffix_lookup_enabled();
+        const int base_N = use_dyn ? df2_draft_build_N(B, min_hr) : pick_ddtree_N(B, min_hr, mean_al_c);
+        if (base_N >= 4) {
             static const bool dec_trace = (std::getenv("PICO_DEC_TRACE") && std::atoi(std::getenv("PICO_DEC_TRACE")) != 0);
             auto td0 = dec_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            auto run_tree_draft_for = [&](const std::vector<ActiveSession*>& list, int want_N) {
+            auto run_tree_draft_for = [&](const std::vector<ActiveSession*>& list, int build_N, int max_fuse_N) {
                 const int K = (int)list.size();
-                if (K <= 0 || want_N < 4) return;
+                if (K <= 0 || build_N < 4) return;
                 int d_sids[kMaxSlots];
                 int32_t root_prev[kMaxSlots][2];
                 int32_t root_toks[kMaxSlots];
+                const DraftVocabWindow* vw_ptrs[kMaxSlots];
                 for (int b = 0; b < K; ++b) {
                     ActiveSession& s = *list[b];
                     SlotState& slot  = slots_[s.slot_id];
@@ -4300,39 +4444,71 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
                     root_prev[b][0] = slot.prev_tokens[0];
                     root_prev[b][1] = slot.prev_tokens[1];
                     root_toks[b]    = slot.pending_token;
+                    vw_ptrs[b]      = &s.vocab_win;
                     const bool g = (s.params.temperature <= 0.0f);
                     h_batch_meta_->pos_start[b]    = slot.seq_len;
                     h_batch_meta_->anchor_token[b] = slot.pending_token;
                     h_batch_meta_->temperature[b]  = s.params.temperature;
                     h_batch_meta_->greedy[b]       = g ? 1 : 0;
                 }
-                fill_batch_meta_pointers(*h_batch_meta_, K, d_sids, /*is_tree=*/true, want_N);
-                launch_df2_tree_batch_graph(K, want_N);
+                fill_batch_meta_pointers(*h_batch_meta_, K, d_sids, /*is_tree=*/true, build_N);
+                h_batch_meta_->df_vocab = select_batch_draft_vocab_plan(vw_ptrs, root_toks, K, df2_vocab_mode());
+                launch_df2_tree_batch_graph(K, build_N);
 
                 DfTreePack tmp_trees[kMaxSlots];
                 CUDA_CHECK(cudaMemcpyAsync(tmp_trees, df2_ws_.tree_out, (size_t)K * sizeof(DfTreePack),
                                            cudaMemcpyDeviceToHost, stream_main_));
-                cudaStreamQuery(stream_main_); // Flush DFlash2 GPU draft (~4..6ms) so CPU hides root PLE I/O!
+                cudaStreamQuery(stream_main_); // Flush DFlash2 GPU draft (~3..5ms) so CPU hides root PLE I/O!
                 weights_.ple_disk.warm_cache_roots(K, root_prev, root_toks);
                 CUDA_CHECK(cudaStreamSynchronize(stream_main_));
                 for (int b = 0; b < K; ++b) {
-                    list[b]->h_tree    = tmp_trees[b];
-                    list[b]->has_tree  = true;
-                    list[b]->tree_N    = want_N;
-                    list[b]->has_draft = false;
+                    ActiveSession& s = *list[b];
+                    if (use_lkp && s.spec_lookup_en) {
+                        const int hr_b = cfg_.max_context - 1 - slots_[s.slot_id].seq_len;
+                        const int max_d_b = std::min(15, std::max(1, hr_b - 1));
+                        const int mf_b = std::min(kMaxTreeNodes, std::max(build_N, max_fuse_N));
+                        SpecTreePackView df_v = pack_to_spec_view(tmp_trees[b]);
+                        SpecTreePackView fu_v{};
+                        const int fused_N = fuse_lookup_into_ddtree(df_v, build_N, s.lookup_idx, s.lookup_model,
+                                                                    mf_b, max_d_b, fu_v, s.lookup_trace);
+                        spec_view_to_pack(fu_v, fused_N, s.h_tree);
+                        s.tree_N = fused_N;
+                    } else {
+                        s.h_tree = tmp_trees[b];
+                        s.tree_N = build_N;
+                        s.lookup_trace.active = false;
+                    }
+                    s.has_tree  = true;
+                    s.has_draft = false;
                 }
             };
 
-            // Any cached tree with s->tree_N >= tree_N is ALREADY prefix-optimal for its first tree_N nodes!
+            // Any cached tree with s->tree_N >= min_cached_N is ALREADY prefix-optimal for its first tree_N nodes!
+            const int min_cached_N = use_dyn ? std::min(base_N, 8) : base_N;
             std::vector<ActiveSession*> need_tree;
             need_tree.reserve(B);
             for (ActiveSession* s : decs) {
-                if (!s->has_tree || s->tree_N < tree_N || s->h_tree.tok[0] != slots_[s->slot_id].pending_token) {
+                if (!s->has_tree || s->tree_N < min_cached_N || s->h_tree.tok[0] != slots_[s->slot_id].pending_token) {
                     need_tree.push_back(s);
                 }
             }
             if (!need_tree.empty()) {
-                run_tree_draft_for(need_tree, tree_N);
+                const int max_fuse_N = use_dyn ? df2_max_fuse_N(B, min_hr) : base_N;
+                run_tree_draft_for(need_tree, base_N, max_fuse_N);
+            }
+
+            int tree_N = base_N;
+            if (use_dyn) {
+                SpecTreePackView views[kMaxSlots];
+                const SpecTreePackView* view_ptrs[kMaxSlots];
+                int avail_Ns[kMaxSlots];
+                for (int b = 0; b < B; ++b) {
+                    views[b] = pack_to_spec_view(decs[b]->h_tree);
+                    view_ptrs[b] = &views[b];
+                    avail_Ns[b] = decs[b]->tree_N;
+                }
+                tree_N = pick_dynamic_tree_width(view_ptrs, avail_Ns, B, min_hr, kMaxVerifyToks);
+                if (tree_N < 4) tree_N = 4;
             }
 
             flush_pending_commits();
@@ -4377,8 +4553,8 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
             CUDA_CHECK(cudaStreamSynchronize(stream_main_));
 
             int     commit_n[kMaxSlots] = {};
-            uint8_t commit_paths[kMaxSlots][kDfBlock] = {};
-            uint8_t act_paths[kMaxSlots][kDfBlock]    = {};
+            uint8_t commit_paths[kMaxSlots][kMaxTreeNodes] = {};
+            uint8_t act_paths[kMaxSlots][kMaxTreeNodes]    = {};
             std::vector<ActiveSession*> still_active;
             std::vector<int>            active_bidx;
             still_active.reserve(B);
@@ -4389,7 +4565,7 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
                 SlotState& slot  = slots_[s.slot_id];
                 int n_accept = 0;
                 int32_t bonus_tok = 0;
-                int32_t committed_toks[kDfBlock] = {};
+                int32_t committed_toks[kMaxTreeNodes] = {};
                 walk_ddtree_accept(s.h_tree, tree_N, h_sampled_flat + (size_t)b * tree_N,
                                    n_accept, bonus_tok, commit_paths[b], committed_toks);
 
@@ -4457,9 +4633,15 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
                         std::chrono::steady_clock::now() - s.t_dec0).count();
                     commit_n[b] = 0;
                 } else {
+                    int32_t obs_toks[kMaxTreeNodes];
+                    const int n_acc_eff = n_commit - 1;
+                    for (int k = 1; k <= n_acc_eff; ++k) obs_toks[k - 1] = committed_toks[k];
+                    obs_toks[n_acc_eff] = bonus_tok;
+                    s.observe_spec_tokens(obs_toks, n_commit);
+
                     commit_n[b] = n_commit;
                     const int ai = (int)still_active.size();
-                    std::memcpy(act_paths[ai], commit_paths[b], kDfBlock);
+                    std::memcpy(act_paths[ai], commit_paths[b], kMaxTreeNodes);
                     still_active.push_back(&s);
                     active_bidx.push_back(b);
                 }
@@ -4490,11 +4672,19 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
                     ws_fp8_dequant_.as<__nv_bfloat16>(),
                     n_act, tree_N, ctx_bidx, ctx_pos, ctx_ntok, stream_main_, act_paths);
 
-                float next_sum_al = 0.0f;
-                for (ActiveSession* s : still_active) next_sum_al += s->ema_al;
-                const int next_N = pick_ddtree_N(n_act, next_min_hr, next_sum_al / (float)n_act);
-                if (next_N >= 4 && (ddtree_mode() > 1 || choose_blk(still_active, false) > 1)) {
-                    run_tree_draft_for(still_active, next_N);
+                if (use_dyn) {
+                    int next_build_N = df2_draft_build_N(n_act, next_min_hr);
+                    int next_fuse_N  = df2_max_fuse_N(n_act, next_min_hr);
+                    if (next_build_N >= 4 && (ddtree_mode() > 1 || choose_blk(still_active, false) > 1)) {
+                        run_tree_draft_for(still_active, next_build_N, next_fuse_N);
+                    }
+                } else {
+                    float next_sum_al = 0.0f;
+                    for (ActiveSession* s : still_active) next_sum_al += s->ema_al;
+                    int next_N = pick_ddtree_N(n_act, next_min_hr, next_sum_al / (float)n_act);
+                    if (next_N >= 4 && (ddtree_mode() > 1 || choose_blk(still_active, false) > 1)) {
+                        run_tree_draft_for(still_active, next_N, next_N);
+                    }
                 }
             }
             if (dec_trace) {
@@ -4518,10 +4708,14 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
         if (K <= 0 || draft_blk < 2) return;
         const int n_d = draft_blk - 1;
         int d_sids[kMaxSlots];
+        int32_t root_toks[kMaxSlots];
+        const DraftVocabWindow* vw_ptrs[kMaxSlots];
         for (int b = 0; b < K; ++b) {
             ActiveSession& s = *list[b];
             SlotState& slot  = slots_[s.slot_id];
-            d_sids[b] = s.slot_id;
+            d_sids[b]    = s.slot_id;
+            root_toks[b] = slot.pending_token;
+            vw_ptrs[b]   = &s.vocab_win;
             const bool g = (s.params.temperature <= 0.0f);
             h_batch_meta_->pos_start[b]    = slot.seq_len;
             h_batch_meta_->anchor_token[b] = slot.pending_token;
@@ -4532,6 +4726,7 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
             }
         }
         fill_batch_meta_pointers(*h_batch_meta_, K, d_sids);
+        h_batch_meta_->df_vocab = select_batch_draft_vocab_plan(vw_ptrs, root_toks, K, df2_vocab_mode());
         launch_df2_draft_batch_graph(K, draft_blk);
 
         // Pull ONLY K * n_d drafted token IDs (<= 112 B!); cand_ids & q_rows persist on GPU!
@@ -4703,6 +4898,12 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
                 std::chrono::steady_clock::now() - s.t_dec0).count();
             commit_n[b] = 0; // skip state commit for finished slot
         } else {
+            int32_t obs_toks[kDfBlock];
+            const int n_acc_eff = n_commit - 1;
+            for (int k = 0; k < n_acc_eff; ++k) obs_toks[k] = s.h_draft[k];
+            obs_toks[n_acc_eff] = bonus_tok;
+            s.observe_spec_tokens(obs_toks, n_commit);
+
             commit_n[b] = n_commit;
             still_active.push_back(&s);
             active_bidx.push_back(b);
@@ -4839,12 +5040,16 @@ int Engine::step_mixed_batch(std::vector<ActiveSession*>& prefills,
         return desired;
     };
 
-    auto run_tree_draft_for = [&](const std::vector<ActiveSession*>& list, int want_N) {
+    const bool use_lkp_mixed = suffix_lookup_enabled();
+    const bool use_dyn_mixed = (ddtree_mode() == 1 && spec_tree_dyn_enabled());
+
+    auto run_tree_draft_for = [&](const std::vector<ActiveSession*>& list, int build_N, int max_fuse_N) {
         const int K = (int)list.size();
-        if (K <= 0 || want_N < 4) return;
+        if (K <= 0 || build_N < 4) return;
         int d_sids[kMaxSlots];
         int32_t root_prev[kMaxSlots][2];
         int32_t root_toks[kMaxSlots];
+        const DraftVocabWindow* vw_ptrs[kMaxSlots];
         for (int b = 0; b < K; ++b) {
             ActiveSession& s = *list[b];
             SlotState& slot  = slots_[s.slot_id];
@@ -4852,14 +5057,16 @@ int Engine::step_mixed_batch(std::vector<ActiveSession*>& prefills,
             root_prev[b][0] = slot.prev_tokens[0];
             root_prev[b][1] = slot.prev_tokens[1];
             root_toks[b]    = slot.pending_token;
+            vw_ptrs[b]      = &s.vocab_win;
             const bool g = (s.params.temperature <= 0.0f);
             h_batch_meta_->pos_start[b]    = slot.seq_len;
             h_batch_meta_->anchor_token[b] = slot.pending_token;
             h_batch_meta_->temperature[b]  = s.params.temperature;
             h_batch_meta_->greedy[b]       = g ? 1 : 0;
         }
-        fill_batch_meta_pointers(*h_batch_meta_, K, d_sids, /*is_tree=*/true, want_N);
-        launch_df2_tree_batch_graph(K, want_N);
+        fill_batch_meta_pointers(*h_batch_meta_, K, d_sids, /*is_tree=*/true, build_N);
+        h_batch_meta_->df_vocab = select_batch_draft_vocab_plan(vw_ptrs, root_toks, K, df2_vocab_mode());
+        launch_df2_tree_batch_graph(K, build_N);
 
         DfTreePack tmp_trees[kMaxSlots];
         CUDA_CHECK(cudaMemcpyAsync(tmp_trees, df2_ws_.tree_out, (size_t)K * sizeof(DfTreePack),
@@ -4868,10 +5075,24 @@ int Engine::step_mixed_batch(std::vector<ActiveSession*>& prefills,
         weights_.ple_disk.warm_cache_roots(K, root_prev, root_toks);
         CUDA_CHECK(cudaStreamSynchronize(stream_main_));
         for (int b = 0; b < K; ++b) {
-            list[b]->h_tree    = tmp_trees[b];
-            list[b]->has_tree  = true;
-            list[b]->tree_N    = want_N;
-            list[b]->has_draft = false;
+            ActiveSession& s = *list[b];
+            if (use_lkp_mixed && s.spec_lookup_en) {
+                const int hr_b = cfg_.max_context - 1 - slots_[s.slot_id].seq_len;
+                const int max_d_b = std::min(15, std::max(1, hr_b - 1));
+                const int mf_b = std::min(kMaxTreeNodes, std::max(build_N, max_fuse_N));
+                SpecTreePackView df_v = pack_to_spec_view(tmp_trees[b]);
+                SpecTreePackView fu_v{};
+                const int fused_N = fuse_lookup_into_ddtree(df_v, build_N, s.lookup_idx, s.lookup_model,
+                                                            mf_b, max_d_b, fu_v, s.lookup_trace);
+                spec_view_to_pack(fu_v, fused_N, s.h_tree);
+                s.tree_N = fused_N;
+            } else {
+                s.h_tree = tmp_trees[b];
+                s.tree_N = build_N;
+                s.lookup_trace.active = false;
+            }
+            s.has_tree  = true;
+            s.has_draft = false;
         }
     };
 
@@ -4880,10 +5101,14 @@ int Engine::step_mixed_batch(std::vector<ActiveSession*>& prefills,
         if (K <= 0 || draft_blk < 2) return;
         const int n_d = draft_blk - 1;
         int d_sids[kMaxSlots];
+        int32_t root_toks[kMaxSlots];
+        const DraftVocabWindow* vw_ptrs[kMaxSlots];
         for (int b = 0; b < K; ++b) {
             ActiveSession& s = *list[b];
             SlotState& slot  = slots_[s.slot_id];
-            d_sids[b] = s.slot_id;
+            d_sids[b]    = s.slot_id;
+            root_toks[b] = slot.pending_token;
+            vw_ptrs[b]   = &s.vocab_win;
             const bool g = (s.params.temperature <= 0.0f);
             h_batch_meta_->pos_start[b]    = slot.seq_len;
             h_batch_meta_->anchor_token[b] = slot.pending_token;
@@ -4894,6 +5119,7 @@ int Engine::step_mixed_batch(std::vector<ActiveSession*>& prefills,
             }
         }
         fill_batch_meta_pointers(*h_batch_meta_, K, d_sids);
+        h_batch_meta_->df_vocab = select_batch_draft_vocab_plan(vw_ptrs, root_toks, K, df2_vocab_mode());
         launch_df2_draft_batch_graph(K, draft_blk);
 
         int32_t tmp_drafts[kMaxSlots * kDfDrafts];
@@ -5020,17 +5246,34 @@ int Engine::step_mixed_batch(std::vector<ActiveSession*>& prefills,
                 dec_is_tree = false;
                 dec_update_state = true;
             } else if (tree_N >= 4) {
-                blk_dec = tree_N;
-                dec_is_tree = true;
-                dec_update_state = false;
                 std::vector<ActiveSession*> need_tree;
                 need_tree.reserve(B_dec);
+                const bool dyn_here = (use_dyn_mixed && est_pf_toks < 256);
+                const int min_need_N = dyn_here ? std::min(tree_N, 8) : tree_N;
                 for (ActiveSession* s : decs) {
-                    if (!s->has_tree || s->tree_N < tree_N || s->h_tree.tok[0] != slots_[s->slot_id].pending_token) {
+                    if (!s->has_tree || s->tree_N < min_need_N || s->h_tree.tok[0] != slots_[s->slot_id].pending_token) {
                         need_tree.push_back(s);
                     }
                 }
-                if (!need_tree.empty()) run_tree_draft_for(need_tree, tree_N);
+                if (!need_tree.empty()) {
+                    const int fuse_cap = std::min(kMaxTreeNodes, std::max(tree_N, max_dec_toks / std::max(1, B_dec)));
+                    run_tree_draft_for(need_tree, tree_N, fuse_cap);
+                }
+                if (dyn_here) {
+                    SpecTreePackView views[kMaxSlots];
+                    const SpecTreePackView* view_ptrs[kMaxSlots];
+                    int avail_Ns[kMaxSlots];
+                    for (int b = 0; b < B_dec; ++b) {
+                        views[b] = pack_to_spec_view(decs[b]->h_tree);
+                        view_ptrs[b] = &views[b];
+                        avail_Ns[b] = decs[b]->tree_N;
+                    }
+                    int dyn_N = pick_dynamic_tree_width(view_ptrs, avail_Ns, B_dec, min_hr, max_dec_toks);
+                    if (dyn_N >= 4) tree_N = dyn_N;
+                }
+                blk_dec = tree_N;
+                dec_is_tree = true;
+                dec_update_state = false;
             } else {
                 while (desired_blk > 1 && B_dec * desired_blk > max_dec_toks) {
                     if      (desired_blk > 6) desired_blk = 6;
@@ -5497,6 +5740,7 @@ int Engine::step_mixed_batch(std::vector<ActiveSession*>& prefills,
                 }
                 slot.pending_token = next_tok;
                 s.record_pen_token(next_tok);
+                s.observe_spec_tokens(&next_tok, 1);
                 s.stats.completion_tokens += 1;
                 s.stats.verify_steps += 1;
                 bool stopped = is_stop_token(next_tok, s.params.stop_token_ids) ||
@@ -5528,8 +5772,8 @@ int Engine::step_mixed_batch(std::vector<ActiveSession*>& prefills,
             }
         } else if (dec_is_tree) {
             int     commit_n[kMaxSlots] = {};
-            uint8_t commit_paths[kMaxSlots][kDfBlock] = {};
-            uint8_t act_paths[kMaxSlots][kDfBlock]    = {};
+            uint8_t commit_paths[kMaxSlots][kMaxTreeNodes] = {};
+            uint8_t act_paths[kMaxSlots][kMaxTreeNodes]    = {};
             std::vector<int> active_bidx;
             active_bidx.reserve(B_dec);
 
@@ -5538,7 +5782,7 @@ int Engine::step_mixed_batch(std::vector<ActiveSession*>& prefills,
                 SlotState& slot  = slots_[s.slot_id];
                 int n_accept = 0;
                 int32_t bonus_tok = 0;
-                int32_t committed_toks[kDfBlock] = {};
+                int32_t committed_toks[kMaxTreeNodes] = {};
                 walk_ddtree_accept(s.h_tree, blk_dec, h_dec_out + (size_t)b * blk_dec,
                                    n_accept, bonus_tok, commit_paths[b], committed_toks);
 
@@ -5606,9 +5850,15 @@ int Engine::step_mixed_batch(std::vector<ActiveSession*>& prefills,
                         std::chrono::steady_clock::now() - s.t_dec0).count();
                     commit_n[b] = 0;
                 } else {
+                    int32_t obs_toks[kMaxTreeNodes];
+                    const int n_acc_eff = n_commit - 1;
+                    for (int k = 1; k <= n_acc_eff; ++k) obs_toks[k - 1] = committed_toks[k];
+                    obs_toks[n_acc_eff] = bonus_tok;
+                    s.observe_spec_tokens(obs_toks, n_commit);
+
                     commit_n[b] = n_commit;
                     const int ai = (int)still_active_dec.size();
-                    std::memcpy(act_paths[ai], commit_paths[b], kDfBlock);
+                    std::memcpy(act_paths[ai], commit_paths[b], kMaxTreeNodes);
                     still_active_dec.push_back(&s);
                     active_bidx.push_back(b);
                 }
@@ -5720,6 +5970,12 @@ int Engine::step_mixed_batch(std::vector<ActiveSession*>& prefills,
                         std::chrono::steady_clock::now() - s.t_dec0).count();
                     commit_n[b] = 0;
                 } else {
+                    int32_t obs_toks[kDfBlock];
+                    const int n_acc_eff = n_commit - 1;
+                    for (int k = 0; k < n_acc_eff; ++k) obs_toks[k] = s.h_draft[k];
+                    obs_toks[n_acc_eff] = bonus_tok;
+                    s.observe_spec_tokens(obs_toks, n_commit);
+
                     commit_n[b] = n_commit;
                     still_active_dec.push_back(&s);
                     active_bidx.push_back(b);
@@ -5768,6 +6024,7 @@ int Engine::step_mixed_batch(std::vector<ActiveSession*>& prefills,
             first_tok = kThinkCloseTokenId;
         }
         s.record_pen_token(first_tok);
+        s.observe_spec_tokens(&first_tok, 1);
         auto t_pf1 = std::chrono::steady_clock::now();
         s.stats.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - s.t_pf0).count();
 
@@ -5805,9 +6062,20 @@ int Engine::step_mixed_batch(std::vector<ActiveSession*>& prefills,
                 next_sum_al += s->ema_al;
             }
             const int n_act = (int)still_active_dec.size();
-            const int next_N = pick_ddtree_N(n_act, next_min_hr, next_sum_al / (float)n_act);
-            if (next_N >= 4 && (ddtree_mode() > 1 || choose_blk(still_active_dec, false) > 1)) {
-                run_tree_draft_for(still_active_dec, next_N);
+            const bool next_has_pf = !next_cands.empty();
+            if (!next_has_pf && use_dyn_mixed) {
+                int next_build_N = df2_draft_build_N(n_act, next_min_hr);
+                int next_fuse_N  = df2_max_fuse_N(n_act, next_min_hr);
+                if (next_build_N >= 4 && (ddtree_mode() > 1 || choose_blk(still_active_dec, false) > 1)) {
+                    run_tree_draft_for(still_active_dec, next_build_N, next_fuse_N);
+                }
+            } else {
+                int next_N = (next_has_pf && mixed_dec_mode >= 3)
+                    ? pick_max_mixed_tree_N(n_act, next_min_hr, 64)
+                    : pick_ddtree_N(n_act, next_min_hr, next_sum_al / (float)n_act);
+                if (next_N >= 4 && (ddtree_mode() > 1 || choose_blk(still_active_dec, false) > 1)) {
+                    run_tree_draft_for(still_active_dec, next_N, next_N);
+                }
             }
         } else {
             const int next_blk = choose_blk(still_active_dec, false);
@@ -6386,7 +6654,7 @@ bool Engine::run_kernel_selftests() {
                 d_kfp2.alloc(h_kfp.size()); d_vfp2.alloc(h_vfp.size()); d_ksc2.alloc(h_ksc.size()*2); d_vsc2.alloc(h_vsc.size()*2);
                 d_ikc2.alloc(h_ikc.size()*2); d_ikt2.alloc(h_ikt.size()*2);
                 d_tk_kfp.alloc(16*2*256); d_tk_vfp.alloc(16*2*256); d_tk_ksc.alloc(16*2*2); d_tk_vsc.alloc(16*2*2);
-                d_tk_ikc.alloc(16*2*128*2); d_tk_ikr.alloc(16*128*2);
+                d_tk_ikc.alloc(16*4*128*2); d_tk_ikr.alloc(16*128*2);
                 d_tkl.alloc(blk*kIdxTopBlocks*4); d_tkt.alloc(blk*kIdxTopBlocks*4);
                 d_ol.alloc(blk*kQsaQDim*2); d_ot.alloc(blk*kQsaQDim*2);
                 d_ml.alloc(sizeof(BatchStepMeta)); d_mt.alloc(sizeof(BatchStepMeta));
@@ -7088,6 +7356,44 @@ bool Engine::run_kernel_selftests() {
                             fprintf(stderr, "FAIL lm_head_n128 FUSED_TOP16 M=%d r=%d k=%d got=(%d,%g) ref=(%d,%g)\n",
                                     M, r, k, got_ti[r * 16 + k], got_tv[r * 16 + k], idx[k], row[idx[k]]);
                             cublasDestroy(cb); return false;
+                        }
+                    }
+                }
+                // 3b) Test FUSED_TOP16 with 3-segment DraftVocabPlan subset (zero extra VRAM; tie rows 17, 5123, 7999 included!)
+                {
+                    DraftVocabPlan hp{};
+                    hp.lead0_tiles   = 10; // [0, 1280) includes row 17
+                    hp.mid_beg_tile  = 32;
+                    hp.mid_tiles     = 10; // [4096, 5376) includes row 5123
+                    hp.tail_beg_tile = 62;
+                    hp.tail_tiles    = 2;  // [7936, 8192) includes row 7999
+                    GpuBuf d_plan;
+                    d_plan.alloc(sizeof(DraftVocabPlan));
+                    CUDA_CHECK(cudaMemcpy(d_plan.ptr, &hp, sizeof(DraftVocabPlan), cudaMemcpyHostToDevice));
+                    lm_head_topk16_f32(cb, lm, d_x.as<__nv_bfloat16>(), d_tid.as<int32_t>(), d_tval.as<float>(),
+                                       d_tv.as<float>(), d_ti.as<int32_t>(), d_ref_l.as<float>(), M,
+                                       d_scr.as<__nv_bfloat16>(), 0, d_plan.as<DraftVocabPlan>());
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    std::vector<int32_t> sub_ti((size_t)M * 16);
+                    std::vector<float>   sub_tv((size_t)M * 16);
+                    CUDA_CHECK(cudaMemcpy(sub_ti.data(), d_tid.ptr,  d_tid.bytes,  cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(sub_tv.data(), d_tval.ptr, d_tval.bytes, cudaMemcpyDeviceToHost));
+                    std::vector<int32_t> sub_rows;
+                    for (int n = 0; n < hp.lead0_tiles * 128; ++n) sub_rows.push_back(n);
+                    for (int n = hp.mid_beg_tile * 128; n < (hp.mid_beg_tile + hp.mid_tiles) * 128; ++n) sub_rows.push_back(n);
+                    for (int n = hp.tail_beg_tile * 128; n < (hp.tail_beg_tile + hp.tail_tiles) * 128; ++n) sub_rows.push_back(n);
+                    for (int r = 0; r < M; ++r) {
+                        std::vector<int32_t> sidx = sub_rows;
+                        const float* row = got_l.data() + (size_t)r * V;
+                        std::partial_sort(sidx.begin(), sidx.begin() + 16, sidx.end(), [&](int a, int b) {
+                            return (row[a] > row[b]) || (row[a] == row[b] && a < b);
+                        });
+                        for (int k = 0; k < 16; ++k) {
+                            if (sub_ti[r * 16 + k] != sidx[k] || std::fabs(sub_tv[r * 16 + k] - row[sidx[k]]) > 1e-4f) {
+                                fprintf(stderr, "FAIL lm_head_n128 SUBSET_TOP16 M=%d r=%d k=%d got=(%d,%g) ref=(%d,%g)\n",
+                                        M, r, k, sub_ti[r * 16 + k], sub_tv[r * 16 + k], sidx[k], row[sidx[k]]);
+                                cublasDestroy(cb); return false;
+                            }
                         }
                     }
                 }
@@ -9484,7 +9790,7 @@ bool Engine::run_ddtree_audit(const std::vector<int32_t>& prompt_ids) {
         std::vector<float> tree_lin((size_t)6 * kVocab);
         CUDA_CHECK(cudaMemcpyAsync(tree_lin.data(), ws_logits_f32_.ptr, tree_lin.size() * 4, cudaMemcpyDeviceToHost, stream_main_));
         CUDA_CHECK(cudaStreamSynchronize(stream_main_));
-        uint8_t cpath_lin[1][kDfBlock] = {{0, 1, 2, 3, 4, 5, 0, 0}};
+        uint8_t cpath_lin[1][kMaxTreeNodes] = {{0, 1, 2, 3, 4, 5}};
         commit_verify_states_batch_meta(1, &sid0, &pos0, &nc, 6, stream_commit_, true, cpath_lin);
         CUDA_CHECK(cudaStreamSynchronize(stream_commit_));
         update_prev_tokens(slots_[0].prev_tokens, lin_toks, nc);
@@ -9606,7 +9912,7 @@ bool Engine::run_ddtree_audit(const std::vector<int32_t>& prompt_ids) {
 
         if (tree_N == 16) {
             // Test commit along path 0 -> 1 -> 4 -> 9 -> 13 -> 15 (6 tokens!)
-            uint8_t cpath[1][kDfBlock] = {{0, 1, 4, 9, 13, 15, 0, 0}};
+            uint8_t cpath[1][kMaxTreeNodes] = {{0, 1, 4, 9, 13, 15}};
             int32_t ctoks[6] = {tp.tok[0], tp.tok[1], tp.tok[4], tp.tok[9], tp.tok[13], tp.tok[15]};
             int nc = 6;
             commit_verify_states_batch_meta(1, &sid0, &pos0, &nc, tree_N, stream_commit_, true, cpath);
@@ -9624,6 +9930,72 @@ bool Engine::run_ddtree_audit(const std::vector<int32_t>& prompt_ids) {
                     md, ram, gam, gap);
             if (md > 1.0f) all_ok = false;
         }
+    }
+
+    // 2b) Audit P2 deep chain: 16-node linear chain (depth 0..15, crosses 4 QSA idx groups!) + 16-token commit!
+    {
+        DfTreePack tp16{};
+        for (int k = 0; k < 16; ++k) {
+            tp16.tok[k]    = (k == 0) ? first_tok : (600 + k * 29);
+            tp16.parent[k] = (int8_t)(k - 1);
+            tp16.depth[k]  = (uint8_t)k;
+        }
+        // Serial T=1 reference across all 16 tokens + post_tok
+        std::vector<std::vector<float>> ref16(16);
+        std::vector<float> ref16_post(kVocab);
+        prefill_slot(0);
+        const int pos0 = slots_[0].seq_len;
+        for (int k = 0; k < 16; ++k) {
+            int32_t t = tp16.tok[k];
+            forward_target(slots_[0], &t, 1, slots_[0].seq_len, true, false, true, true);
+            update_prev_tokens(slots_[0].prev_tokens, &t, 1);
+            slots_[0].seq_len += 1;
+            ref16[k].resize(kVocab);
+            CUDA_CHECK(cudaMemcpyAsync(ref16[k].data(), ws_logits_f32_.ptr, (size_t)kVocab * 4,
+                                       cudaMemcpyDeviceToHost, stream_main_));
+            CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+        }
+        forward_target(slots_[0], &post_tok, 1, slots_[0].seq_len, true, false, true, true);
+        CUDA_CHECK(cudaMemcpyAsync(ref16_post.data(), ws_logits_f32_.ptr, (size_t)kVocab * 4,
+                                   cudaMemcpyDeviceToHost, stream_main_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+
+        // Tree N=16 verify + 16-token commit + post_tok
+        prefill_slot(0);
+        int sid0 = 0;
+        fill_batch_meta_pointers(*h_batch_meta_, 1, &sid0, true, 16);
+        fill_tree_topology_meta(*h_batch_meta_, 0, tp16, 16);
+        h_batch_meta_->pos_start[0]   = pos0;
+        h_batch_meta_->temperature[0] = 0.0f;
+        h_batch_meta_->greedy[0]      = 1;
+        h_batch_meta_->max_top_k      = 1;
+        launch_target_tree_batch_graph(1, &sid0, tp16.tok, 16, true, /*need_logits=*/true);
+        std::vector<float> got16((size_t)16 * kVocab);
+        CUDA_CHECK(cudaMemcpyAsync(got16.data(), ws_logits_f32_.ptr, got16.size() * 4,
+                                   cudaMemcpyDeviceToHost, stream_main_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+        float worst16 = 0.0f; int wn16 = -1;
+        for (int k = 0; k < 16; ++k) {
+            float md = 0, gap = 0; int32_t ram = 0, gam = 0;
+            logit_diff_info(ref16[k].data(), got16.data() + (size_t)k * kVocab, md, ram, gam, gap);
+            if (md > worst16) { worst16 = md; wn16 = k; }
+        }
+        uint8_t cpath16[1][kMaxTreeNodes] = {{0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}};
+        int nc16 = 16;
+        commit_verify_states_batch_meta(1, &sid0, &pos0, &nc16, 16, stream_commit_, true, cpath16);
+        CUDA_CHECK(cudaStreamSynchronize(stream_commit_));
+        update_prev_tokens(slots_[0].prev_tokens, tp16.tok, nc16);
+        slots_[0].seq_len += nc16;
+        forward_target(slots_[0], &post_tok, 1, slots_[0].seq_len, true, false, true, true);
+        std::vector<float> got16_post(kVocab);
+        CUDA_CHECK(cudaMemcpyAsync(got16_post.data(), ws_logits_f32_.ptr, (size_t)kVocab * 4,
+                                   cudaMemcpyDeviceToHost, stream_main_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
+        float md_p16 = 0, gap_p16 = 0; int32_t ram_p16 = 0, gam_p16 = 0;
+        logit_diff_info(ref16_post.data(), got16_post.data(), md_p16, ram_p16, gam_p16, gap_p16);
+        fprintf(stderr, "  [B=1 DEPTH-15 CHAIN N=16] VERIFY worst_max_d=%.4f (depth %d) | POST-16-COMMIT max_d=%.4f (am %d vs %d, gap=%.4f)\n",
+                worst16, wn16, md_p16, ram_p16, gam_p16, gap_p16);
+        if (worst16 > 1.0f || md_p16 > 1.0f) all_ok = false;
     }
 
     // 3) Audit B=4 if max_slots >= 4 (N=8 and N=16)
@@ -9895,7 +10267,7 @@ bool Engine::run_mixed_agent_selftest() {
                     update_prev_tokens(slots_[0].prev_tokens, dec_toks, 1);
                     slots_[0].seq_len += 1;
                 } else if (is_tr) {
-                    uint8_t cpath[1][kDfBlock] = {{0, 1, 3, 6, 0, 0, 0, 0}};
+                    uint8_t cpath[1][kMaxTreeNodes] = {{0, 1, 3, 6}};
                     int32_t ctoks[4] = {dec_toks[0], dec_toks[1], dec_toks[3], dec_toks[6]};
                     int nc = 4, pos0 = slots_[0].seq_len;
                     commit_verify_states_batch_meta(1, &dec_sid, &pos0, &nc, blk, stream_commit_, true, cpath);
@@ -9964,7 +10336,7 @@ bool Engine::run_mixed_agent_selftest() {
                         update_prev_tokens(slots_[0].prev_tokens, dec_toks, 1);
                         slots_[0].seq_len += 1;
                     } else if (is_tr) {
-                        uint8_t cpath[1][kDfBlock] = {{0, 1, 3, 6, 0, 0, 0, 0}};
+                        uint8_t cpath[1][kMaxTreeNodes] = {{0, 1, 3, 6}};
                         int32_t ctoks[4] = {dec_toks[0], dec_toks[1], dec_toks[3], dec_toks[6]};
                         int nc = 4, pos0 = slots_[0].seq_len;
                         commit_verify_states_batch_meta(1, &dec_sid, &pos0, &nc, blk, stream_commit_, true, cpath);

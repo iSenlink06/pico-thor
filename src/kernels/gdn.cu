@@ -11114,13 +11114,13 @@ __global__ void k_gdn_commit_s_v8_batch(const BatchStepMeta* __restrict__ meta, 
     const GdnVerifyTrace tr = meta->gdn_trace[gi][b];
 
     const bool use_tree = (meta->is_tree != 0);
-    __shared__ float sm_k[8][128], sm_v[8][16], sm_decay[8], sm_beta[8];
+    __shared__ float sm_k[kMaxTreeNodes][128], sm_v[kMaxTreeNodes][16], sm_decay[kMaxTreeNodes], sm_beta[kMaxTreeNodes];
     for (int t = 0; t < n_accept; ++t) {
         const int src_t = use_tree ? (int)meta->commit_path[b][t] : t;
         sm_k[t][tx] = bf16_to_f32(__ldg(tr.k_norm + (size_t)src_t * 2048 + hk * 128 + tx));
     }
-    if (tx < n_accept * 16) {
-        const int t = tx >> 4, j = tx & 15;
+    for (int idx = tx; idx < n_accept * 16; idx += 128) {
+        const int t = idx >> 4, j = idx & 15;
         const int src_t = use_tree ? (int)meta->commit_path[b][t] : t;
         sm_v[t][j] = bf16_to_f32(__ldg(tr.v_val + (size_t)src_t * 4096 + hv * 128 + dv_tile * 16 + j));
     }

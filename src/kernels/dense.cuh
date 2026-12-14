@@ -252,6 +252,8 @@ void lm_head_argmax_f32(cublasHandle_t cublas,
 
 // Fused Persistent N_TILE=128 LM head + Exact Top-16 (0 DRAM logits written/read for DFlash2 FP8 M<=64!).
 // tmp_vals/tmp_ids: >= M * 128 * 16 floats/ints; fallback_logits: [M, V] if non-FP8 or M>64.
+// Optional d_vocab_plan (device pointer, e.g. &d_meta->df_vocab): restricts DFlash2 draft scan to
+// 128-row-aligned high-frequency subsets with ZERO extra VRAM & ZERO target-model precision loss!
 void lm_head_topk16_f32(cublasHandle_t cublas,
                         const DenseMat& lm_head,
                         const __nv_bfloat16* X,
@@ -262,7 +264,8 @@ void lm_head_topk16_f32(cublasHandle_t cublas,
                         float* fallback_logits,
                         int M,
                         __nv_bfloat16* fp8_scratch,
-                        cudaStream_t stream);
+                        cudaStream_t stream,
+                        const DraftVocabPlan* d_vocab_plan = nullptr);
 
 // Fused Persistent N_TILE=128 LM head + Exact Top-32 + GPU Stochastic Sampling / Speculative Verify!
 // Used when penalties are inactive and max_top_k <= 32 (eliminates 48 MB DRAM logits + radix stage1!).

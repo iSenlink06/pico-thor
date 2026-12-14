@@ -215,6 +215,38 @@ public:
         int     tree_N     = 0;     // DDTree node count (4, 6, 8, 10, 12, or 16)
         DfTreePack h_tree  = {};
 
+        // P1/P2/P3: per-session draft vocab window, online suffix automaton & Empirical-Bayes lookup model
+        bool                  spec_lookup_en = false;
+        DraftVocabWindow      vocab_win;
+        SuffixLookupIndex     lookup_idx;
+        LookupAcceptanceModel lookup_model;
+        LookupTraceMeta       lookup_trace;
+
+        void init_spec_state(bool enable_lookup = true) {
+            spec_lookup_en = enable_lookup;
+            vocab_win.reset();
+            vocab_win.push_prompt_tail(prompt_ids.data(), (int)prompt_ids.size());
+            if (enable_lookup) {
+                lookup_idx.init_from_prompt(prompt_ids.data(), (int)prompt_ids.size());
+            } else {
+                lookup_idx.reset();
+            }
+            lookup_model.reset();
+            lookup_trace = LookupTraceMeta{};
+        }
+        void observe_spec_tokens(const int32_t* new_toks, int n_toks) {
+            if (!new_toks || n_toks <= 0) return;
+            if (spec_lookup_en && lookup_trace.active) {
+                int matched = 0;
+                const int lim = std::min(n_toks, lookup_trace.chain_len);
+                while (matched < lim && new_toks[matched] == lookup_trace.chain[matched]) ++matched;
+                lookup_model.observe(lookup_trace.match_len, lookup_trace.agree, lookup_trace.chain_len, matched);
+                lookup_trace.active = false;
+            }
+            for (int i = 0; i < n_toks; ++i) vocab_win.push(new_toks[i]);
+            if (spec_lookup_en) lookup_idx.append_span(new_toks, n_toks);
+        }
+
         // Background PLE prefetch metadata & system-boundary Tip tracking
         int  sys_end_pos = 0;         // exact ChatML system-prompt end boundary (0 if none)
         int  df_ring_valid_from = -1; // earliest contiguous token in slot.df_ring (-1 if invalid)
@@ -426,7 +458,7 @@ private:
     void commit_verify_states_batch_meta(int B, const int* slot_ids, const int* pos_starts,
                                          const int* n_commits, int verify_blk, cudaStream_t stream,
                                          bool is_tree = false,
-                                         const uint8_t commit_paths[][kDfBlock] = nullptr);
+                                         const uint8_t commit_paths[][kMaxTreeNodes] = nullptr);
 
     void launch_verify8_graph(int slot_id, const int32_t* verify_ids, int pos_verify, bool greedy);
     void launch_decode1_graph(int slot_id, int32_t tok, int pos, bool greedy);
