@@ -64,14 +64,14 @@ git clone https://github.com/tu95/pico-thor-qwen4.git && cd pico-thor-qwen4
 
 # 2. 下载原始 HF Safetensors 权重（零格式转换）
 mkdir -p models
-huggingface-cli download RadixArk/Qwen4-35B-A3B-NVFP4  --local-dir models/Qwen4-35B-A3B-NVFP4
-huggingface-cli download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/Qwen4-35B-A3B-Dflash2
+huggingface-cli download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir models/Qwen4-35B-A3B-NVFP4
+huggingface-cli download dari-ai/Qwen4-35B-A3B-DFlash2-Agent --local-dir models/Qwen4-35B-A3B-DFlash2-Agent
 
 # 3. 零损自测 + 配置 HugePages + 一键安装 systemd 服务（默认推荐 4×262K 甜点档）
 ./build/pico-qwen4 --test-kernels
 sudo PICO_HUGEPAGES=21760 ./ensure_hugepages.sh
 PICO_MODEL_DIR="$PWD/models/Qwen4-35B-A3B-NVFP4" \
-PICO_DFLASH2_DIR="$PWD/models/Qwen4-35B-A3B-Dflash2" \
+PICO_DFLASH2_DIR="$PWD/models/Qwen4-35B-A3B-DFlash2-Agent" \
 PICO_MAX_SLOTS=4 PICO_MAX_CONTEXT=262144 PICO_HUGEPAGES=21760 ./install_service.sh
 ```
 
@@ -85,6 +85,25 @@ curl http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/jso
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8000" ANTHROPIC_API_KEY="local-thor" ANTHROPIC_MODEL="qwen4-35b-a3b"
 claude
 ```
+
+---
+
+## 最新零损草稿全栈升级（`DFlash2-Agent` + 动态词表草稿头 + 深度 15 后缀树融合 + 动态树宽）
+
+在严守 **Thor Qwen4 在 NVFP4 基础上一点精度都不能降** 的前提下（`0 B` 额外显存、目标验证 100% 保持原样 248K 全词表逐位无损），`main` 已合入 4 项草稿侧全栈零损优化并切换默认草稿模型为 **[`dari-ai/Qwen4-35B-A3B-DFlash2-Agent`](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent)**（Apache-2.0，与原 `RadixArk/Qwen4-35B-A3B-Dflash2` 80 个张量完全同构即插即用）：
+
+1. **P0 — `DFlash2-Agent` v3 草稿权重**：三路热态 A/B 全面胜出，单路 Agent 回合与工具调用直接提速 `+101% ~ +112%`。
+2. **P1 — 零显存 5 档动态词表草稿头 + 单路 `M=7` 融合零 DRAM Top-16**（`PICO_DF2_VOCAB=2` 默认开启）：按最近 64 token 在共享 `lm_head` 上自动切换 `65K / 91K-ZH / 96K / 148K / 248K` 切片，单步草稿直省 `1.02 ms`。
+3. **P2 — 在线后缀自动机融合 `Pairwise-DDTree`（深度 15 / `N=16`）**（`PICO_SUFFIX_LOOKUP=1` 默认开启）：CPU 64K 窗口后缀自动机 + 经验贝叶斯接受率模型，打通 GDN 16-token 提交与 QSA 4 组树索引，突破 7 草稿上限。
+4. **P3 — 按 Thor 实测硬件台阶校准的逐轮动态树宽**（`PICO_SPEC_TREE_DYN=1` 默认开启）：按当轮节点精确概率 `node_prob` 最大化 `E[tokens(N)] / cost(B, N)`。
+
+| Thor `6×262K` 热态实测场景 | 原 `RadixArk` 草稿 | **`DFlash2-Agent` + P1–P3** | 提升 |
+| --- | ---: | ---: | ---: |
+| **单路 Agent 回合 / 工具调用（端到端 wall）** | `72.8` / `95.2 tok/s` | **`156.6`** / **`213.9 tok/s`** | **`+115.1%`** / **`+124.7%`** |
+| **单路代码编辑（纯解码 / wall）** | `287.3` / `226.0 tok/s` | **`417.9`** / **`329.3 tok/s`** | **`+45.5%`** |
+| **单路散文 / 中文问答 / 中文思考 / JSON** | `108.8` / `139.9` / `101.0` / `200.1` | **`153.6`** / **`158.8`** / **`149.3`** / **`231.8 tok/s`** | **`+13.5% ~ +47.8%`** |
+| **单路随机 `T=1.0`（Agent / 代码编辑 / 散文）** | `96.6` / `165.3` / `101.2` | **`111.4`** / **`214.6`** / **`107.9 tok/s`** | **`+6.6% ~ +29.8%`** |
+| **6 路并发（Agent wall / 代码 / 散文 / JSON）** | `271.3` / `317.2` / `334.2` / `636.5` | **`561.2`** / **`360.4`** / **`359.3`** / **`675.4 tok/s`** | **`+6.1% ~ +106.9%`** |
 
 ---
 

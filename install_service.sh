@@ -11,7 +11,15 @@ ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 RUN_USER="${PICO_USER:-$(id -un)}"
 RUN_GROUP="${PICO_GROUP:-$(id -gn)}"
 MODEL_DIR="${PICO_MODEL_DIR:-$ROOT_DIR/models/Qwen4-35B-A3B-NVFP4}"
-DFLASH2_DIR="${PICO_DFLASH2_DIR:-$ROOT_DIR/models/Qwen4-35B-A3B-Dflash2}"
+if [[ -n "${PICO_DFLASH2_DIR:-}" ]]; then
+    DFLASH2_DIR="$PICO_DFLASH2_DIR"
+elif [[ -d "$ROOT_DIR/models/Qwen4-35B-A3B-DFlash2-Agent" ]]; then
+    DFLASH2_DIR="$ROOT_DIR/models/Qwen4-35B-A3B-DFlash2-Agent"
+elif [[ -d "$ROOT_DIR/models/Qwen4-35B-A3B-Dflash2" ]]; then
+    DFLASH2_DIR="$ROOT_DIR/models/Qwen4-35B-A3B-Dflash2"
+else
+    DFLASH2_DIR="$ROOT_DIR/models/Qwen4-35B-A3B-DFlash2-Agent"
+fi
 LORA_DIR="${PICO_LORA_DIR:-}"
 DENSE_DTYPE="${PICO_DENSE_DTYPE:-fp8}"
 KV_DTYPE="${PICO_KV_DTYPE:-fp8}"

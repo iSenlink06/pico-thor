@@ -33,7 +33,7 @@ Requirements:
 - **GPU / OS**: NVIDIA DRIVE Thor (`aarch64`, Blackwell `sm_110a`, stock DRIVE OS kernel with `/dev/nvmap` and 64 GiB unified memory).
 - **CUDA 13 / `nvcc` / `g++`**: **NOT required on the host!** Step 2 pulls the self-contained **CUDA 13.5.1 user-mode compat (`libcuda 620.81`) + `cuBLAS 13.11.0.59` + prebuilt `v0.9.0` `sm_110a` single binary** from GitHub Release `v0.9.0` completely into `./cuda13/` — zero OS flashing, zero kernel/driver changes.
 - **Python**: **NOT required at runtime!** The `pico-qwen4` binary embeds a pure C++20 SGLang-parity HTTP/SSE server (OpenAI Chat / Completions / Responses, Anthropic Messages, Prometheus `/metrics`, native tokenizer & vision preprocessor) plus the built-in Web UI (`/` and `/api-monitor`).
-- **Disk**: At least **30 GB** free (`~23 GB` target model + `~1.3 GB` DFlash2 + `~1.1 GB` unpacked CUDA 13 runtime).
+- **Disk**: At least **30 GB** free (`~23 GB` target model + `~0.75 GB` DFlash2-Agent + `~1.1 GB` unpacked CUDA 13 runtime).
 
 > **CRITICAL — Embedded OS Storage Quota Guard (Run BEFORE Downloading Weights!)**
 > Some embedded DRIVE OS images ship a background storage-quota cleanup service (e.g. `*partition*manager*.service`) that monitors data partitions and **automatically deletes unrecognised top-level directories** once partition usage crosses ~50% — which can silently wipe your 25–45 GB model directory right after download!
@@ -75,9 +75,10 @@ mkdir -p models
 huggingface-cli download RadixArk/Qwen4-35B-A3B-NVFP4 \
   --local-dir models/Qwen4-35B-A3B-NVFP4
 
-# DFlash2 speculative drafter (strongly recommended: ~2x solo decode, 100% bit-exact greedy parity)
-huggingface-cli download RadixArk/Qwen4-35B-A3B-Dflash2 \
-  --local-dir models/Qwen4-35B-A3B-Dflash2
+# DFlash2-Agent speculative drafter (strongly recommended: Agent-tuned drop-in DFlash2 v3, 100% bit-exact greedy parity)
+# Drop-in compatible with RadixArk/Qwen4-35B-A3B-Dflash2 (same 80 tensors, ~754 MB, Apache-2.0)
+huggingface-cli download dari-ai/Qwen4-35B-A3B-DFlash2-Agent \
+  --local-dir models/Qwen4-35B-A3B-DFlash2-Agent
 ```
 
 Optional (only if the user explicitly requests the rank-2 orthogonal abliteration LoRA, `416 KiB` VRAM):
@@ -124,7 +125,7 @@ Thanks to the embedded `$ORIGIN/../cuda13` `RPATH`, `./build/pico-qwen4` automat
 # 2) Verify 100% bit-exact greedy parity (DFlash2 ON vs OFF)
 ./build/pico-qwen4 \
   --model models/Qwen4-35B-A3B-NVFP4 \
-  --dflash2 models/Qwen4-35B-A3B-Dflash2 \
+  --dflash2 models/Qwen4-35B-A3B-DFlash2-Agent \
   --dense-dtype fp8 --kv-dtype fp8 \
   --test-parity --max-tokens 128
 ```
@@ -141,7 +142,7 @@ Verify BOTH checks print `PASS` (**`77/77`** kernel tests including `moe_tcgen05
 
 ```bash
 PICO_MODEL_DIR="$PWD/models/Qwen4-35B-A3B-NVFP4" \
-PICO_DFLASH2_DIR="$PWD/models/Qwen4-35B-A3B-Dflash2" \
+PICO_DFLASH2_DIR="$PWD/models/Qwen4-35B-A3B-DFlash2-Agent" \
 PICO_MAX_SLOTS=4 \
 PICO_MAX_CONTEXT=262144 \
 PICO_HUGEPAGES=21760 \
@@ -154,7 +155,7 @@ PICO_PORT=8000 \
 
 ```bash
 PICO_MODEL_DIR="$PWD/models/Qwen4-35B-A3B-NVFP4" \
-PICO_DFLASH2_DIR="$PWD/models/Qwen4-35B-A3B-Dflash2" \
+PICO_DFLASH2_DIR="$PWD/models/Qwen4-35B-A3B-DFlash2-Agent" \
 PICO_MAX_SLOTS=8 \
 PICO_MAX_CONTEXT=262144 \
 PICO_HUGEPAGES=24576 \

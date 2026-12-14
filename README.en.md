@@ -64,14 +64,14 @@ git clone https://github.com/tu95/pico-thor-qwen4.git && cd pico-thor-qwen4
 
 # 2. Download raw HF Safetensors weights (zero conversion)
 mkdir -p models
-huggingface-cli download RadixArk/Qwen4-35B-A3B-NVFP4  --local-dir models/Qwen4-35B-A3B-NVFP4
-huggingface-cli download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/Qwen4-35B-A3B-Dflash2
+huggingface-cli download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir models/Qwen4-35B-A3B-NVFP4
+huggingface-cli download dari-ai/Qwen4-35B-A3B-DFlash2-Agent --local-dir models/Qwen4-35B-A3B-DFlash2-Agent
 
 # 3. Verify lossless kernels + configure HugePages + install systemd service (default 4×262K sweet spot)
 ./build/pico-qwen4 --test-kernels
 sudo PICO_HUGEPAGES=21760 ./ensure_hugepages.sh
 PICO_MODEL_DIR="$PWD/models/Qwen4-35B-A3B-NVFP4" \
-PICO_DFLASH2_DIR="$PWD/models/Qwen4-35B-A3B-Dflash2" \
+PICO_DFLASH2_DIR="$PWD/models/Qwen4-35B-A3B-DFlash2-Agent" \
 PICO_MAX_SLOTS=4 PICO_MAX_CONTEXT=262144 PICO_HUGEPAGES=21760 ./install_service.sh
 ```
 
@@ -85,6 +85,25 @@ curl http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/jso
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8000" ANTHROPIC_API_KEY="local-thor" ANTHROPIC_MODEL="qwen4-35b-a3b"
 claude
 ```
+
+---
+
+## Latest Zero-Loss Drafter Stack (`DFlash2-Agent` + Dynamic Draft Vocab + Depth-15 Suffix DDTree + Dynamic Tree Width)
+
+Strictly maintaining **zero target-model precision loss beyond NVFP4** (`0 B` extra VRAM, 100% full-248K bit-exact target verification), `main` integrates 4 drafter-side optimizations and updates the default drafter to **[`dari-ai/Qwen4-35B-A3B-DFlash2-Agent`](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent)** (Apache-2.0, drop-in 80-tensor replacement for `RadixArk/Qwen4-35B-A3B-Dflash2`):
+
+1. **P0 — `DFlash2-Agent` v3 Drafter**: Wins 3-way warmed A/B across every workload (`+101% ~ +112%` solo agent/tool-call speedup with zero code changes).
+2. **P1 — Zero-Extra-VRAM 5-Tier Dynamic Draft Vocab + Solo `M=7` Fused Zero-DRAM Top-16** (`PICO_DF2_VOCAB=2` ON by default): Dynamically slices the shared FP8 `lm_head` across `65K / 91K-ZH / 96K / 148K / 248K` tiers based on the last 64 tokens (`-1.02 ms/step`).
+3. **P2 — Online Suffix Automaton Fused into `Pairwise-DDTree` (Depth 15 / `N=16`)** (`PICO_SUFFIX_LOOKUP=1` ON by default): 64K-window CPU suffix automaton + Empirical-Bayes prior fused into DDTree with 16-token GDN commit & 4-group QSA tree indexing, breaking past the 7-draft ceiling (`code_edit 417.9 tok/s`).
+4. **P3 — Hardware-Calibrated Per-Step Dynamic Tree Width** (`PICO_SPEC_TREE_DYN=1` ON by default): Maximizes `E[tokens(N)] / thor_ddtree_round_cost_ms(B, N)` per step using exact `node_prob` calibrated to live Thor `sm_110a` `M>8` / `M>32` cliffs.
+
+| Warmed Thor `6×262K` Workload | Legacy `RadixArk` | **`DFlash2-Agent` + P1–P3** | Gain |
+| --- | ---: | ---: | ---: |
+| **Solo Agent Turn / Tool Call (wall)** | `72.8` / `95.2 tok/s` | **`156.6`** / **`213.9 tok/s`** | **`+115.1%`** / **`+124.7%`** |
+| **Solo Code Edit (dec / wall)** | `287.3` / `226.0 tok/s` | **`417.9`** / **`329.3 tok/s`** | **`+45.5%`** |
+| **Solo Prose / ZH / ZH-Think / JSON** | `108.8` / `139.9` / `101.0` / `200.1` | **`153.6`** / **`158.8`** / **`149.3`** / **`231.8 tok/s`** | **`+13.5% ~ +47.8%`** |
+| **Solo Stochastic `T=1.0` (Agent / Edit / Prose)** | `96.6` / `165.3` / `101.2` | **`111.4`** / **`214.6`** / **`107.9 tok/s`** | **`+6.6% ~ +29.8%`** |
+| **6× Batch (Agent wall / Code / Prose / JSON)** | `271.3` / `317.2` / `334.2` / `636.5` | **`561.2`** / **`360.4`** / **`359.3`** / **`675.4 tok/s`** | **`+6.1% ~ +106.9%`** |
 
 ---
 
