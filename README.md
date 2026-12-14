@@ -13,9 +13,9 @@
 
 全程严守 **在 NVFP4 基础上零精度损失**（无损 BF16 稀疏索引 + FP32 累加 + 100% 贪心逐位一致），内置 OpenAI / Anthropic / SGLang 兼容 API、纯 GPU 监控面板与一键测速台。
 
-| 冷 Prefill（`24K → 256K`） | 单流 / 6 路并发解码（`v0.9.0`） | 单 Thor 多 Agent 并发（`v0.9.0`） | 纯 C++20 单二进制 |
+| 冷 Prefill（`24K → 256K`） | 单流 / 6 路并发解码（`v0.10.0`） | 单 Thor 多 Agent 并发（`v0.10.0`） | 纯 C++20 单二进制 |
 | :---: | :---: | :---: | :---: |
-| **`8,925 → 8,133 tok/s`**<br>256K 仅 `32.16s` · 10/10 捞针全中 | **`175.8 tok/s`** 单流代码 · **`237.1`** JSON<br>**`414.7 tok/s`** 6 路代码 · **`665.0`** 6 路 JSON | **`489.5 tok/s`** 6 路 Pi Agent（`26K` ctx · `81.3`/路）<br>**`551.3 tok/s`** 6 路 4K 测速台 · TTFT **`0.17s`** | **CUDA 13.5.1 · 零 Python**<br>全主流 Agent 协议 + 防死循环护栏 |
+| **`8,925 → 8,133 tok/s`**<br>256K 仅 `32.16s` · 10/10 捞针全中 | **`417.9 tok/s`** 单流代码编辑 · **`231.8`** JSON<br>**`153.6`** 散文 · **`675.4 tok/s`** 6 路 JSON | **`561.2 tok/s`** 6 路 Agent（`+107%`）<br>**`213.9 tok/s`** 单路工具调用（`+125%`） | **CUDA 13.5.1 · 零 Python**<br>DFlash2-Agent + 服务端并发测速台 |
 
 ---
 
@@ -57,7 +57,7 @@
 ### 手动 3 步部署
 
 ```bash
-# 1. 拉取代码 + 离线 CUDA 13.5.1 compat / cuBLAS 13.11 运行时 + 预编译 v0.9.0 二进制（零编译开箱即用）
+# 1. 拉取代码 + 离线 CUDA 13.5.1 compat / cuBLAS 13.11 运行时 + 预编译 v0.10.0 二进制（零编译开箱即用）
 git clone https://github.com/tu95/pico-thor-qwen4.git && cd pico-thor-qwen4
 ./scripts/setup_cuda13_thor.sh
 # （可选：如需本机从源码重编，追加 --with-toolkit 并执行 make -j$(nproc)）
@@ -88,9 +88,9 @@ claude
 
 ---
 
-## 最新零损草稿全栈升级（`DFlash2-Agent` + 动态词表草稿头 + 深度 15 后缀树融合 + 动态树宽）
+## `v0.10.0` 零损草稿全栈提速 & 服务端 Pi Agent 并发测速台
 
-在严守 **Thor Qwen4 在 NVFP4 基础上一点精度都不能降** 的前提下（`0 B` 额外显存、目标验证 100% 保持原样 248K 全词表逐位无损），`main` 已合入 4 项草稿侧全栈零损优化并切换默认草稿模型为 **[`dari-ai/Qwen4-35B-A3B-DFlash2-Agent`](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent)**（Apache-2.0，与原 `RadixArk/Qwen4-35B-A3B-Dflash2` 80 个张量完全同构即插即用）：
+在严守 **Thor Qwen4 在 NVFP4 基础上一点精度都不能降** 的前提下（`0 B` 额外显存、目标验证 100% 保持原样 248K 全词表逐位无损），`v0.10.0` 合入 4 项草稿侧全栈零损优化、切换默认草稿模型为 **[`dari-ai/Qwen4-35B-A3B-DFlash2-Agent`](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent)**（Apache-2.0，与原 `RadixArk/Qwen4-35B-A3B-Dflash2` 80 个张量完全同构即插即用），并新增**服务端单 SSE Pi Agent 并发测速台**（突破浏览器单域 6 连接限制，支持 `×1`~`×8` 满槽实测与实时预填充/缓存命中遥测）：
 
 1. **P0 — `DFlash2-Agent` v3 草稿权重**：三路热态 A/B 全面胜出，单路 Agent 回合与工具调用直接提速 `+101% ~ +112%`。
 2. **P1 — 零显存 5 档动态词表草稿头 + 单路 `M=7` 融合零 DRAM Top-16**（`PICO_DF2_VOCAB=2` 默认开启）：按最近 64 token 在共享 `lm_head` 上自动切换 `65K / 91K-ZH / 96K / 148K / 248K` 切片，单步草稿直省 `1.02 ms`。

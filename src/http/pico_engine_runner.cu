@@ -27,7 +27,7 @@ PicoEngineRunner::PicoEngineRunner(pico::Engine& eng, std::string alias)
     const auto& cfg = eng_.config();
     info_.model_dir = cfg.target_dir;
     info_.alias = std::move(alias);
-    info_.version = "0.9.0-cpp";
+    info_.version = "0.10.0-cpp";
     info_.max_slots = cfg.max_slots;
     info_.max_context = cfg.max_context;
     info_.enable_dflash = cfg.enable_dflash && eng_.weights().dflash2.loaded;
@@ -188,6 +188,7 @@ void PicoEngineRunner::refresh_telemetry_locked(
             ++n_prefill;
             double pf_s = std::chrono::duration<double>(now - rj->sess.t_pf0).count();
             sl.prompt_ms = pf_s * 1000.0;
+            rj->stream->update_prefill_live(rj->sess.stats.cached_tokens, rj->sess.prefill_off, sl.prompt_ms);
             int computed = std::max(0, rj->sess.prefill_off - rj->sess.stats.cached_tokens);
             if (pf_s > 0.05 && computed > 0) {
                 agg_pf_tps += static_cast<double>(computed) / pf_s;
@@ -196,6 +197,10 @@ void PicoEngineRunner::refresh_telemetry_locked(
             sl.state = "decode";
             ++n_decode;
             sl.prompt_ms = rj->sess.stats.prefill_ms;
+            rj->stream->update_prefill_live(
+                rj->sess.stats.cached_tokens,
+                static_cast<int32_t>(rj->sess.prompt_ids.size()),
+                rj->sess.stats.prefill_ms);
             double dec_s = std::chrono::duration<double>(now - rj->sess.t_dec0).count();
             if (dec_s > 0.05 && rj->sess.stats.completion_tokens > 1) {
                 sl.tok_s = static_cast<double>(rj->sess.stats.completion_tokens - 1) / dec_s;
@@ -459,11 +464,16 @@ void PicoEngineRunner::worker_loop() {
                     raw_job->has_first_tok = true;
                     raw_job->ttft_s = std::chrono::duration<double>(
                         std::chrono::steady_clock::now() - raw_job->t_start).count();
+                    raw_job->stream->update_prefill_live(
+                        raw_job->sess.stats.cached_tokens,
+                        static_cast<int32_t>(raw_job->sess.prompt_ids.size()),
+                        raw_job->sess.stats.prefill_ms);
                 }
                 return raw_job->stream->push_token(tok);
             };
 
             eng_.start_session(job->sess, sid, /*allow_prefix_cache=*/true);
+            job->stream->update_prefill_live(job->sess.stats.cached_tokens, job->sess.prefill_off, 0.0);
             running.push_back(std::move(job));
         }
 

@@ -90,6 +90,31 @@ public:
         return cancelled_.load(std::memory_order_acquire);
     }
 
+    struct LivePrefillState {
+        int32_t cached_tokens = 0;
+        int32_t prefill_done = 0;
+        double prefill_ms = 0.0;
+        bool ready = false;
+    };
+
+    void update_prefill_live(int32_t cached, int32_t done, double pf_ms) {
+        live_cached_.store(cached, std::memory_order_relaxed);
+        live_pf_done_.store(done, std::memory_order_relaxed);
+        live_pf_ms_x10_.store(static_cast<int64_t>(pf_ms * 10.0), std::memory_order_relaxed);
+        live_pf_ready_.store(true, std::memory_order_release);
+    }
+
+    LivePrefillState live_prefill() const {
+        LivePrefillState s;
+        s.ready = live_pf_ready_.load(std::memory_order_acquire);
+        if (s.ready) {
+            s.cached_tokens = live_cached_.load(std::memory_order_relaxed);
+            s.prefill_done = live_pf_done_.load(std::memory_order_relaxed);
+            s.prefill_ms = static_cast<double>(live_pf_ms_x10_.load(std::memory_order_relaxed)) * 0.1;
+        }
+        return s;
+    }
+
     PopResult try_pop(int32_t& out_tok, GenEndStats& out_end) {
         std::lock_guard<std::mutex> lk(mu_);
         if (!tokens_.empty()) {
@@ -141,12 +166,16 @@ private:
     GenEndStats end_stats_;
     bool done_ = false;
     std::atomic<bool> cancelled_{false};
+    std::atomic<bool> live_pf_ready_{false};
+    std::atomic<int32_t> live_cached_{0};
+    std::atomic<int32_t> live_pf_done_{0};
+    std::atomic<int64_t> live_pf_ms_x10_{0};
 };
 
 struct EngineInfo {
     std::string model_dir;
     std::string alias = "qwen4-35b-a3b";
-    std::string version = "0.9.0-cpp";
+    std::string version = "0.10.0-cpp";
     std::string commit;
     int32_t max_slots = 4;
     int32_t max_context = 262144;

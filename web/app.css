@@ -708,8 +708,21 @@ a.tot { color: inherit; text-decoration: none; }
 .bn-chip[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: rgba(255, 122, 61, .10); }
 .bn-chip:disabled { opacity: .35; cursor: not-allowed; }
 .bn-row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-.bn-in, .bn-sel { width: 100%; min-height: 30px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); font: 400 12.5px/1.2 var(--font-mono); color: var(--fg); }
+.bn-in, .bn-sel, .bn-ta { width: 100%; min-height: 30px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); font: 400 12.5px/1.2 var(--font-mono); color: var(--fg); }
 .bn-sel { font-family: var(--font-sans); }
+.bn-ta { font-family: var(--font-sans); min-height: 54px; resize: vertical; line-height: 1.4; }
+.bn-pi-sum { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; padding: 10px 12px; border: 1px solid var(--accent-line); border-radius: 8px; background: var(--surface); }
+.bn-pi-kpi { display: flex; flex-direction: column; gap: 3px; }
+.bn-pi-kpi span { font: 400 10.5px/1 var(--font-mono); color: var(--fg-3); text-transform: uppercase; letter-spacing: .05em; }
+.bn-pi-kpi b { font: 600 16px/1.1 var(--font-mono); color: var(--fg); }
+.bn-pi-kpi b.hot { color: var(--accent); }
+.bn-pi-kpi b.warn { color: var(--err); }
+.bn-pi-tag { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px; font: 500 10.5px/1.2 var(--font-mono); background: var(--basalt-800); color: var(--fg-2); }
+.bn-pi-tag.think { color: #f0b866; background: rgba(240, 184, 102, .14); }
+.bn-pi-tag.write { color: var(--accent); background: rgba(255, 122, 61, .14); }
+.bn-pi-tag.done { color: #5bd68f; background: rgba(91, 214, 143, .14); }
+.bn-pi-tag.fail { color: var(--err); background: rgba(217, 58, 91, .16); }
+.bn-pi-tail { margin: 0; padding: 6px 8px; border-radius: 6px; background: rgba(0, 0, 0, .22); font: 400 11px/1.35 var(--font-mono); color: var(--fg-3); white-space: pre-wrap; word-break: break-all; max-height: 54px; overflow: hidden; }
 .bn-check { display: inline-flex; align-items: center; gap: 8px; font: 400 12.5px/1.3 var(--font-sans); color: var(--fg-2); cursor: pointer; }
 .bn-check input { accent-color: var(--accent); width: 14px; height: 14px; }
 .bn-custom { display: flex; gap: 6px; }

@@ -573,7 +573,7 @@ void MetricsStore::sampler_loop(EngineRunner* runner) {
             };
 
             push_hist(hist_tok_s_, tel.live_state == "generating" ? tel.live_tok_s : -1.0);
-            push_hist(hist_prefill_tok_s_, tel.live_state == "reading" ? tel.live_prefill_tok_s : 0.0);
+            push_hist(hist_prefill_tok_s_, tel.live_prefill_tok_s > 0.0 ? tel.live_prefill_tok_s : 0.0);
             push_hist(hist_gpu_util_, tel.gpu_util_pct);
             push_hist(hist_gpu_temp_, sys.gpu_temp_c);
             push_hist(hist_disk_read_, sys.disk_read_mb_s);

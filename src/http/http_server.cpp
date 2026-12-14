@@ -2342,8 +2342,8 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
     }
 
     const std::string mode = opt_str(body, "mode", "decode");
-    if (mode != "decode" && mode != "prefill") {
-        send_openai_error(res, 400, "mode must be 'decode' or 'prefill'");
+    if (mode != "decode" && mode != "prefill" && mode != "pi") {
+        send_openai_error(res, 400, "mode must be 'decode', 'prefill', or 'pi'");
         return;
     }
 
@@ -2351,6 +2351,10 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
     const int32_t max_ctx = info.max_context;
     const int32_t max_slots = std::max<int32_t>(1, info.max_slots);
 
+    struct PiSessionInput {
+        std::string user_prompt;
+        ojson messages;  // optional explicit messages array
+    };
     struct BenchSpec {
         std::string mode;
         std::vector<int32_t> concurrency;
@@ -2362,6 +2366,12 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
         int32_t start_ctx = 0;
         bool flush_cache = true;
         std::vector<int32_t> sizes;
+        // Pi Agent real multi-session burst fields
+        std::string pi_system_prompt;
+        std::string pi_reasoning_effort = "low";
+        bool pi_no_tools = true;
+        bool pi_warmup = false;
+        std::vector<PiSessionInput> pi_sessions;
     } spec;
     spec.mode = mode;
 
@@ -2393,7 +2403,7 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
         int32_t raw_ctx = opt_int(body, "start_ctx", 0);
         spec.start_ctx = (raw_ctx > 0) ? std::clamp<int32_t>(raw_ctx, 256, std::max<int32_t>(256, max_ctx - 1024)) : 0;
         spec.flush_cache = opt_bool(body, "flush_cache", true);
-    } else {
+    } else if (mode == "prefill") {
         if (body.contains("sizes") && body["sizes"].is_array()) {
             for (const auto& x : body["sizes"]) {
                 if (x.is_number()) {
@@ -2406,6 +2416,39 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
         spec.sizes.erase(std::unique(spec.sizes.begin(), spec.sizes.end()), spec.sizes.end());
         if (spec.sizes.empty()) {
             send_openai_error(res, 400, "sizes array must contain at least one valid context size");
+            return;
+        }
+    } else {
+        // mode == "pi": server-side true-concurrent Pi Agent multi-session burst over 1 SSE stream
+        spec.pi_system_prompt = opt_str(body, "system_prompt", "");
+        spec.pi_reasoning_effort = opt_str(body, "reasoning_effort", "low");
+        if (spec.pi_reasoning_effort != "off" && spec.pi_reasoning_effort != "low" &&
+            spec.pi_reasoning_effort != "medium" && spec.pi_reasoning_effort != "high" &&
+            spec.pi_reasoning_effort != "xhigh") {
+            spec.pi_reasoning_effort = "low";
+        }
+        spec.max_tokens = std::clamp<int32_t>(opt_int(body, "max_tokens", 16384), 1, 32768);
+        spec.temperature = std::clamp(opt_float(body, "temperature", static_cast<float>(default_temperature())), 0.0f, 2.0f);
+        spec.pi_no_tools = opt_bool(body, "no_tools", true);
+        spec.flush_cache = opt_bool(body, "flush_cache", false);
+        spec.pi_warmup = opt_bool(body, "warmup", false);
+        if (body.contains("sessions") && body["sessions"].is_array()) {
+            for (const auto& item : body["sessions"]) {
+                if (spec.pi_sessions.size() >= 16) break;
+                if (!item.is_object()) continue;
+                PiSessionInput inp;
+                if (item.contains("messages") && item["messages"].is_array() && !item["messages"].empty()) {
+                    inp.messages = item["messages"];
+                } else {
+                    inp.user_prompt = opt_str(item, "user_prompt", "");
+                }
+                if (!inp.messages.is_null() || !inp.user_prompt.empty()) {
+                    spec.pi_sessions.push_back(std::move(inp));
+                }
+            }
+        }
+        if (spec.pi_sessions.empty()) {
+            send_openai_error(res, 400, "sessions array must contain 1..16 valid session entries");
             return;
         }
     }
@@ -2423,7 +2466,7 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
 
     res.set_chunked_content_provider(
         "text/event-stream; charset=utf-8",
-        [&self, spec = std::move(spec), max_ctx, max_slots, lease](size_t, httplib::DataSink& sink) -> bool {
+        [this, &self, spec = std::move(spec), max_ctx, max_slots, lease](size_t, httplib::DataSink& sink) -> bool {
             using Clock = std::chrono::steady_clock;
             const std::string run_id = random_hex(6);
             bool cancelled = false;
@@ -2882,7 +2925,7 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
                         break;
                     }
                 }
-            } else {
+            } else if (spec.mode == "prefill") {
                 // Prefill sweep mode
                 const size_t total_sz = spec.sizes.size();
                 self.metrics_.log("bench", "info",
@@ -2999,6 +3042,497 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
                         cancelled = true;
                         break;
                     }
+                }
+            } else {
+                // Pi Agent true-concurrent multi-session burst over 1 SSE connection
+                // (bypasses browser HTTP/1.1 6-connection-per-origin limit for x6/x8+ bursts)
+                const size_t n_sess = spec.pi_sessions.size();
+                self.metrics_.log("bench", "info",
+                                  "Server-side Pi Agent bench started: concurrency=" + std::to_string(n_sess) +
+                                  " effort=" + spec.pi_reasoning_effort +
+                                  " max_tokens=" + std::to_string(spec.max_tokens) +
+                                  " flush=" + (spec.flush_cache ? "1" : "0") +
+                                  " warmup=" + (spec.pi_warmup ? "1" : "0"));
+
+                std::string pi_err;
+                if (spec.flush_cache && !is_aborted()) {
+                    if (!bench_sse_event(sink, "status", ojson{{"phase", "flushing"}})) {
+                        cancelled = true;
+                    } else {
+                        self.runner_.flush_cache();
+                    }
+                }
+
+                ojson base_req_body = ojson{
+                    {"max_tokens", spec.max_tokens},
+                    {"temperature", spec.temperature},
+                    {"reasoning_effort", spec.pi_reasoning_effort},
+                };
+                if (spec.pi_reasoning_effort == "off") {
+                    base_req_body["enable_thinking"] = false;
+                }
+
+                auto build_pi_session_req = [&](const ojson& raw_msgs, const ojson& rbody,
+                                                const std::string& path, bool& starts_in_think_out) -> GenRequest {
+                    ojson msgs = raw_msgs;
+                    ojson tools;
+                    if (spec.pi_no_tools) {
+                        std::tie(msgs, tools) = apply_tool_choice(msgs, tools, ojson("none"));
+                    }
+                    RenderedPrompt rp = this->render_chat_prompt(self, msgs, tools, rbody);
+                    this->validate_prompt_len(self, rp.prompt_ids);
+                    starts_in_think_out = (!rp.prompt_ids.empty() && rp.prompt_ids.back() == TOK_THINK_O);
+                    return this->build_gen_request(self, rbody, "bench", path,
+                                                   std::move(rp.prompt_ids), std::move(rp.images),
+                                                   spec.max_tokens, "max_tokens", nullptr);
+                };
+
+                // Optional shared-prefix warmup before the concurrent burst
+                if (!cancelled && !is_aborted() && spec.pi_warmup && !spec.pi_system_prompt.empty()) {
+                    if (!bench_sse_event(sink, "status", ojson{{"phase", "warming"}})) {
+                        cancelled = true;
+                    } else {
+                        try {
+                            ojson wmsgs = ojson::array({
+                                ojson{{"role", "system"}, {"content", spec.pi_system_prompt}},
+                                ojson{{"role", "user"}, {"content", "Reply with OK only."}},
+                            });
+                            ojson wbody = base_req_body;
+                            wbody["max_tokens"] = 1;
+                            wbody["temperature"] = 0.0f;
+                            bool dummy_think = false;
+                            GenRequest wr = build_pi_session_req(wmsgs, wbody, "/api/bench:pi_warm", dummy_think);
+                            wr.req_id = "bpw_" + run_id;
+                            const int32_t w_plen = static_cast<int32_t>(wr.prompt_ids.size());
+                            auto wtracker = std::make_shared<RequestTracker>(self.metrics_, "/api/bench:pi_warm", "bench", false);
+                            wtracker->on_engine_start();
+                            std::vector<GenRequest> wbatch;
+                            wbatch.push_back(std::move(wr));
+                            auto wout = run_concurrent_batch(std::move(wbatch), [&](int64_t, double, double el) {
+                                return bench_sse_event(sink, "status", ojson{
+                                    {"phase", "warming"},
+                                    {"elapsedSec", std::round(el * 10.0) / 10.0},
+                                });
+                            });
+                            wtracker->on_engine_finish();
+                            if (!wout.empty()) {
+                                if (wout[0].ok) {
+                                    wtracker->record_complete(wout[0].stats, w_plen,
+                                                              wout[0].stats.finish_reason.empty() ? "stop" : wout[0].stats.finish_reason,
+                                                              "bpw_" + run_id);
+                                } else if (cancelled || wout[0].stats.finish_reason == "cancelled") {
+                                    wtracker->record_cancelled();
+                                } else {
+                                    wtracker->record_error("engine_error");
+                                }
+                            }
+                        } catch (const std::exception& e) {
+                            pi_err = std::string("warmup failed: ") + e.what();
+                        }
+                    }
+                }
+
+                std::vector<GenRequest> eval_reqs;
+                std::vector<bool> starts_in_think(n_sess, false);
+                std::vector<int32_t> prompt_lens(n_sess, 0);
+                if (!cancelled && !is_aborted() && pi_err.empty()) {
+                    eval_reqs.reserve(n_sess);
+                    try {
+                        for (size_t i = 0; i < n_sess; ++i) {
+                            ojson msgs;
+                            if (!spec.pi_sessions[i].messages.is_null()) {
+                                msgs = spec.pi_sessions[i].messages;
+                            } else {
+                                msgs = ojson::array();
+                                if (!spec.pi_system_prompt.empty()) {
+                                    msgs.push_back(ojson{{"role", "system"}, {"content", spec.pi_system_prompt}});
+                                }
+                                msgs.push_back(ojson{{"role", "user"}, {"content", spec.pi_sessions[i].user_prompt}});
+                            }
+                            bool sit = false;
+                            GenRequest gr = build_pi_session_req(msgs, base_req_body, "/api/bench:pi", sit);
+                            gr.req_id = "bpi_" + run_id + "_" + std::to_string(i);
+                            starts_in_think[i] = sit;
+                            prompt_lens[i] = static_cast<int32_t>(gr.prompt_ids.size());
+                            eval_reqs.push_back(std::move(gr));
+                        }
+                    } catch (const std::exception& e) {
+                        pi_err = e.what();
+                    }
+                }
+
+                if (!cancelled && !is_aborted() && pi_err.empty()) {
+                    ojson p_arr = ojson::array();
+                    for (int32_t pl : prompt_lens) p_arr.push_back(pl);
+                    if (!bench_sse_event(sink, "pi_start", ojson{
+                            {"concurrency", static_cast<int>(n_sess)},
+                            {"promptTokens", std::move(p_arr)},
+                        })) {
+                        cancelled = true;
+                    }
+                }
+
+                if (!cancelled && !is_aborted() && pi_err.empty()) {
+                    struct PiSlotTrack {
+                        std::string req_id;
+                        std::shared_ptr<RequestTracker> tracker;
+                        bool in_think = false;
+                        bool has_first = false;
+                        bool has_first_content = false;
+                        bool finished = false;
+                        bool ok = false;
+                        Clock::time_point t_submit;
+                        Clock::time_point t_first;
+                        Clock::time_point t_first_content;
+                        Clock::time_point t_end;
+                        int32_t prompt_tokens = 0;
+                        int32_t est_think = 0;
+                        int32_t est_content = 0;
+                        int32_t code_lines = 0;
+                        std::string tail_buf;
+                        IncrementalUTF8Decoder utf8;
+                        GenEndStats stats;
+                    };
+
+                    auto append_tail = [](std::string& buf, std::string_view piece) {
+                        if (piece.empty()) return;
+                        buf.append(piece.data(), piece.size());
+                        constexpr size_t kMaxTailBytes = 420;
+                        if (buf.size() > kMaxTailBytes) {
+                            size_t drop = buf.size() - kMaxTailBytes;
+                            while (drop < buf.size() && (static_cast<unsigned char>(buf[drop]) & 0xC0u) == 0x80u) {
+                                ++drop;
+                            }
+                            buf.erase(0, drop);
+                        }
+                    };
+
+                    auto format_tail = [](const std::string& buf) -> std::string {
+                        size_t end = buf.size();
+                        while (end > 0 && (buf[end - 1] == '\n' || buf[end - 1] == '\r' ||
+                                           buf[end - 1] == ' ' || buf[end - 1] == '\t')) {
+                            --end;
+                        }
+                        if (end == 0) return "";
+                        size_t pos = end;
+                        int lines = 0;
+                        while (pos > 0) {
+                            if (buf[pos - 1] == '\n') {
+                                ++lines;
+                                if (lines >= 2) break;
+                            }
+                            --pos;
+                        }
+                        return buf.substr(pos, end - pos);
+                    };
+
+                    auto on_pi_token = [&](PiSlotTrack& st, int32_t tid, Clock::time_point now) {
+                        if (st.tracker) st.tracker->on_token();
+                        if (tid == TOK_THINK_O) {
+                            st.in_think = true;
+                            return;
+                        }
+                        if (tid == TOK_THINK_C) {
+                            std::string fl = st.utf8.flush();
+                            if (!fl.empty()) append_tail(st.tail_buf, fl);
+                            st.in_think = false;
+                            return;
+                        }
+                        if (!st.has_first) {
+                            st.has_first = true;
+                            st.t_first = now;
+                        }
+                        std::string piece = st.utf8.feed(self.tok_.decode_token_bytes(tid));
+                        if (st.in_think) {
+                            st.est_think += 1;
+                            append_tail(st.tail_buf, piece);
+                        } else {
+                            if (!st.has_first_content) {
+                                st.has_first_content = true;
+                                st.t_first_content = now;
+                            }
+                            st.est_content += 1;
+                            for (char ch : piece) {
+                                if (ch == '\n') st.code_lines += 1;
+                            }
+                            append_tail(st.tail_buf, piece);
+                        }
+                    };
+
+                    auto on_pi_end = [&](PiSlotTrack& st, GenEndStats&& es, Clock::time_point now) {
+                        std::string fl = st.utf8.flush();
+                        if (!fl.empty()) {
+                            if (!st.in_think) {
+                                for (char ch : fl) {
+                                    if (ch == '\n') st.code_lines += 1;
+                                }
+                            }
+                            append_tail(st.tail_buf, fl);
+                        }
+                        st.t_end = now;
+                        if (!st.has_first) st.t_first = now;
+                        st.stats = std::move(es);
+                        const int32_t total_est = st.est_think + st.est_content;
+                        st.ok = st.stats.error_msg.empty() &&
+                                st.stats.finish_reason != "cancelled" &&
+                                (st.stats.completion_tokens > 0 || total_est > 0);
+                        st.finished = true;
+                        if (st.tracker) {
+                            st.tracker->on_engine_finish();
+                            if (st.ok) {
+                                const std::string fin = st.stats.finish_reason.empty() ? "stop" : st.stats.finish_reason;
+                                st.tracker->record_complete(st.stats, st.prompt_tokens, fin, st.req_id);
+                            } else if (st.stats.finish_reason == "cancelled") {
+                                st.tracker->record_cancelled();
+                            } else {
+                                st.tracker->record_error("engine_error");
+                            }
+                        }
+                    };
+
+                    std::vector<std::shared_ptr<GenStream>> streams(n_sess);
+                    std::vector<PiSlotTrack> slots(n_sess);
+                    size_t remaining = n_sess;
+                    const auto t_burst0 = Clock::now();
+                    for (size_t i = 0; i < n_sess; ++i) {
+                        streams[i] = std::make_shared<GenStream>();
+                        slots[i].req_id = eval_reqs[i].req_id;
+                        slots[i].tracker = std::make_shared<RequestTracker>(self.metrics_, "/api/bench:pi", "bench", true);
+                        slots[i].in_think = starts_in_think[i];
+                        slots[i].prompt_tokens = prompt_lens[i];
+                        slots[i].t_submit = Clock::now();
+                        slots[i].tracker->on_engine_start();
+                        self.runner_.submit(std::move(eval_reqs[i]), streams[i]);
+                    }
+
+                    auto cancel_and_drain_pi = [&]() {
+                        for (size_t i = 0; i < n_sess; ++i) {
+                            if (!slots[i].finished) streams[i]->cancel();
+                        }
+                        const auto deadline = Clock::now() + std::chrono::milliseconds(2000);
+                        while (remaining > 0 && Clock::now() < deadline) {
+                            bool prog = false;
+                            for (size_t i = 0; i < n_sess; ++i) {
+                                if (slots[i].finished) continue;
+                                int32_t tok = -1;
+                                GenEndStats es;
+                                auto r = streams[i]->try_pop(tok, es);
+                                while (r == GenStream::PopResult::TOKEN) {
+                                    prog = true;
+                                    r = streams[i]->try_pop(tok, es);
+                                }
+                                if (r == GenStream::PopResult::END) {
+                                    on_pi_end(slots[i], std::move(es), Clock::now());
+                                    --remaining;
+                                    prog = true;
+                                }
+                            }
+                            if (!prog && remaining > 0) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                            }
+                        }
+                    };
+
+                    auto emit_pi_state = [&](Clock::time_point now) -> bool {
+                        ojson arr = ojson::array();
+                        size_t done_cnt = 0;
+                        for (size_t i = 0; i < n_sess; ++i) {
+                            const auto& st = slots[i];
+                            if (st.finished) ++done_cnt;
+                            const auto live_pf = streams[i]->live_prefill();
+                            std::string phase;
+                            if (st.finished) {
+                                phase = st.ok ? "done" : "fail";
+                            } else if (!st.has_first) {
+                                phase = live_pf.ready ? "prefill" : "wait";
+                            } else {
+                                phase = st.in_think ? "think" : "write";
+                            }
+
+                            const double ttft_ms = st.has_first
+                                ? std::chrono::duration<double, std::milli>(st.t_first - st.t_submit).count()
+                                : 0.0;
+                            const double ttfc_ms = st.has_first_content
+                                ? std::chrono::duration<double, std::milli>(st.t_first_content - st.t_submit).count()
+                                : 0.0;
+                            const double wall_s = std::chrono::duration<double>(
+                                (st.finished ? st.t_end : now) - st.t_submit).count();
+
+                            const int32_t est_tot = st.est_think + st.est_content;
+                            const int32_t comp_toks = (st.finished && st.stats.completion_tokens > 0)
+                                ? st.stats.completion_tokens
+                                : est_tot;
+                            const int32_t reas_toks = st.est_think;
+                            const int32_t cont_toks = st.finished
+                                ? std::max<int32_t>(0, comp_toks - reas_toks)
+                                : st.est_content;
+                            const int32_t p_toks = (st.finished && st.stats.prompt_tokens > 0)
+                                ? st.stats.prompt_tokens
+                                : st.prompt_tokens;
+                            const int32_t c_toks = st.finished
+                                ? st.stats.cached_tokens
+                                : (live_pf.ready ? live_pf.cached_tokens : 0);
+                            const int32_t pf_done = st.finished
+                                ? p_toks
+                                : (live_pf.ready ? std::min(p_toks, live_pf.prefill_done) : 0);
+                            const double pf_ms = (st.finished && st.stats.prefill_ms > 0.0)
+                                ? st.stats.prefill_ms
+                                : (live_pf.ready ? live_pf.prefill_ms : 0.0);
+                            const int32_t pf_computed = std::max<int32_t>(0, pf_done - c_toks);
+                            const double pf_tps = (pf_computed > 0 && pf_ms > 10.0)
+                                ? (static_cast<double>(pf_computed) / (pf_ms / 1000.0))
+                                : 0.0;
+
+                            double srv_dec_tps = 0.0;
+                            if (st.finished && comp_toks > 1 && st.stats.decode_ms > 0.0) {
+                                srv_dec_tps = static_cast<double>(comp_toks - 1) / (st.stats.decode_ms / 1000.0);
+                            }
+                            double dec_tps = 0.0;
+                            if (srv_dec_tps > 0.0) {
+                                dec_tps = srv_dec_tps;
+                            } else if (st.has_first && comp_toks > 0) {
+                                const double dec_s = std::max(
+                                    st.finished ? 0.05 : 0.02,
+                                    std::chrono::duration<double>((st.finished ? st.t_end : now) - st.t_first).count());
+                                dec_tps = static_cast<double>(comp_toks) / dec_s;
+                            }
+
+                            std::string err_str;
+                            if (st.finished && !st.ok) {
+                                err_str = !st.stats.error_msg.empty()
+                                    ? st.stats.error_msg
+                                    : (st.stats.finish_reason.empty() ? "failed" : st.stats.finish_reason);
+                            }
+
+                            arr.push_back(ojson{
+                                {"idx", static_cast<int>(i)},
+                                {"phase", phase},
+                                {"ttftMs", std::round(ttft_ms * 10.0) / 10.0},
+                                {"ttfcMs", std::round(ttfc_ms * 10.0) / 10.0},
+                                {"promptTokens", p_toks},
+                                {"cachedTokens", c_toks},
+                                {"prefillDone", pf_done},
+                                {"prefillTps", std::round(pf_tps * 10.0) / 10.0},
+                                {"completionTokens", comp_toks},
+                                {"estTokens", est_tot},
+                                {"reasoningTokens", reas_toks},
+                                {"contentTokens", cont_toks},
+                                {"codeLines", st.code_lines + (cont_toks > 0 ? 1 : 0)},
+                                {"decodeTps", std::round(dec_tps * 10.0) / 10.0},
+                                {"serverPromptMs", std::round(pf_ms * 10.0) / 10.0},
+                                {"serverDecodeMs", st.finished ? std::round(st.stats.decode_ms * 10.0) / 10.0 : 0.0},
+                                {"serverDecodeTps", std::round(srv_dec_tps * 10.0) / 10.0},
+                                {"wallSec", std::round(wall_s * 100.0) / 100.0},
+                                {"finishReason", st.finished ? st.stats.finish_reason : std::string()},
+                                {"tail", format_tail(st.tail_buf)},
+                                {"error", err_str},
+                            });
+                        }
+                        const double burst_s = std::chrono::duration<double>(now - t_burst0).count();
+                        return bench_sse_event(sink, "pi_state", ojson{
+                            {"wallSec", std::round(burst_s * 100.0) / 100.0},
+                            {"done", static_cast<int>(done_cnt)},
+                            {"slots", std::move(arr)},
+                        });
+                    };
+
+                    auto last_tick = t_burst0;
+                    while (remaining > 0) {
+                        if (is_aborted()) {
+                            cancelled = true;
+                            cancel_and_drain_pi();
+                            break;
+                        }
+
+                        bool any_activity = false;
+                        bool any_finished = false;
+                        size_t first_active = n_sess;
+                        for (size_t i = 0; i < n_sess; ++i) {
+                            if (slots[i].finished) continue;
+                            if (first_active == n_sess) first_active = i;
+                            int32_t tok = -1;
+                            GenEndStats es;
+                            while (true) {
+                                auto r = streams[i]->try_pop(tok, es);
+                                if (r == GenStream::PopResult::TOKEN) {
+                                    any_activity = true;
+                                    on_pi_token(slots[i], tok, Clock::now());
+                                } else if (r == GenStream::PopResult::END) {
+                                    any_activity = true;
+                                    any_finished = true;
+                                    on_pi_end(slots[i], std::move(es), Clock::now());
+                                    --remaining;
+                                    break;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+
+                        auto now = Clock::now();
+                        if (any_finished || std::chrono::duration<double>(now - last_tick).count() >= 0.15) {
+                            last_tick = now;
+                            if (!emit_pi_state(now)) {
+                                cancelled = true;
+                                cancel_and_drain_pi();
+                                break;
+                            }
+                        }
+
+                        if (!any_activity && remaining > 0 && first_active < n_sess) {
+                            int32_t tok = -1;
+                            GenEndStats es;
+                            auto r = streams[first_active]->pop(tok, es, 15);
+                            if (r == GenStream::PopResult::TOKEN) {
+                                on_pi_token(slots[first_active], tok, Clock::now());
+                            } else if (r == GenStream::PopResult::END) {
+                                on_pi_end(slots[first_active], std::move(es), Clock::now());
+                                --remaining;
+                                if (!emit_pi_state(Clock::now())) {
+                                    cancelled = true;
+                                    cancel_and_drain_pi();
+                                    break;
+                                }
+                                last_tick = Clock::now();
+                            }
+                        }
+                    }
+
+                    if (!cancelled) {
+                        const auto t_done = Clock::now();
+                        emit_pi_state(t_done);
+
+                        int ok_cnt = 0;
+                        int64_t tot_comp = 0, tot_prompt = 0, tot_cached = 0;
+                        double max_ttft = 0.0, min_ttft = 1e18;
+                        for (const auto& st : slots) {
+                            if (st.ok) ++ok_cnt;
+                            tot_comp += (st.stats.completion_tokens > 0 ? st.stats.completion_tokens : (st.est_think + st.est_content));
+                            tot_prompt += (st.stats.prompt_tokens > 0 ? st.stats.prompt_tokens : st.prompt_tokens);
+                            tot_cached += st.stats.cached_tokens;
+                            if (st.has_first) {
+                                double tm = std::chrono::duration<double, std::milli>(st.t_first - st.t_submit).count();
+                                if (tm > max_ttft) max_ttft = tm;
+                                if (tm < min_ttft) min_ttft = tm;
+                            }
+                        }
+                        const double wall_s = std::max(0.05, std::chrono::duration<double>(t_done - t_burst0).count());
+                        const double dec_s = std::max(0.05, wall_s - (min_ttft < 1e17 ? min_ttft / 1000.0 : 0.0));
+                        const double agg_tps = static_cast<double>(tot_comp) / dec_s;
+                        const double hit_pct = tot_prompt > 0 ? (100.0 * static_cast<double>(tot_cached) / static_cast<double>(tot_prompt)) : 0.0;
+                        char lbuf[256];
+                        std::snprintf(lbuf, sizeof(lbuf),
+                                      "Bench Pi Agent x%zu (%d/%zu ok): agg=%.1f tok/s, max_TTFT=%.0fms, cache=%.1f%%, wall=%.1fs",
+                                      n_sess, ok_cnt, n_sess, agg_tps, max_ttft, hit_pct, wall_s);
+                        self.metrics_.log("bench", "info", lbuf);
+                    }
+                }
+
+                if (!cancelled && !pi_err.empty()) {
+                    bench_sse_event(sink, "done", ojson{{"status", "failed"}, {"error", pi_err}});
+                    sink.done();
+                    lease->release();
+                    return true;
                 }
             }
 

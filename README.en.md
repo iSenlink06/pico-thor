@@ -13,9 +13,9 @@ A scratch-built pure CUDA C++20 / PTX single-binary inference engine and product
 
 Strictly enforces **zero precision loss beyond NVFP4** (exact BF16 sparse indexer, FP32 accumulation, 100% bit-exact greedy parity), with built-in OpenAI / Anthropic / SGLang APIs, live GPU dashboard, and an in-browser benchmark suite.
 
-| Cold Prefill (`24K → 256K`) | Solo / 6-Slot Decode (`v0.9.0`) | Multi-Agent Concurrency (`v0.9.0`) | Pure C++20 Single Binary |
+| Cold Prefill (`24K → 256K`) | Solo / 6-Slot Decode (`v0.10.0`) | Multi-Agent Concurrency (`v0.10.0`) | Pure C++20 Single Binary |
 | :---: | :---: | :---: | :---: |
-| **`8,925 → 8,133 tok/s`**<br>256K in `32.16s` · 10/10 needles | **`175.8 tok/s`** solo code · **`237.1`** JSON<br>**`414.7 tok/s`** 6× code · **`665.0`** 6× JSON | **`489.5 tok/s`** 6× Pi Agents (`26K` ctx · `81.3`/slot)<br>**`551.3 tok/s`** 6× 4K `/api/bench` · TTFT **`0.17s`** | **CUDA 13.5.1 · Zero Python**<br>Full Agent Protocols + Anti-Loop |
+| **`8,925 → 8,133 tok/s`**<br>256K in `32.16s` · 10/10 needles | **`417.9 tok/s`** solo edit · **`231.8`** JSON<br>**`153.6`** prose · **`675.4 tok/s`** 6× JSON | **`561.2 tok/s`** 6× Agent (`+107%`)<br>**`213.9 tok/s`** solo tool call (`+125%`) | **CUDA 13.5.1 · Zero Python**<br>DFlash2-Agent + Server-Side Bench |
 
 ---
 
@@ -57,7 +57,7 @@ Follow https://raw.githubusercontent.com/tu95/pico-thor-qwen4/main/DEPLOY_AGENT.
 ### Manual 3-Step Setup
 
 ```bash
-# 1. Clone + install self-contained CUDA 13.5.1 compat / cuBLAS 13.11 runtime + prebuilt v0.9.0 binary (zero compile)
+# 1. Clone + install self-contained CUDA 13.5.1 compat / cuBLAS 13.11 runtime + prebuilt v0.10.0 binary (zero compile)
 git clone https://github.com/tu95/pico-thor-qwen4.git && cd pico-thor-qwen4
 ./scripts/setup_cuda13_thor.sh
 # (Optional: pass --with-toolkit && make -j$(nproc) to rebuild from source)
@@ -88,9 +88,9 @@ claude
 
 ---
 
-## Latest Zero-Loss Drafter Stack (`DFlash2-Agent` + Dynamic Draft Vocab + Depth-15 Suffix DDTree + Dynamic Tree Width)
+## `v0.10.0` Zero-Loss Drafter Stack & Server-Side Pi Agent Benchmark
 
-Strictly maintaining **zero target-model precision loss beyond NVFP4** (`0 B` extra VRAM, 100% full-248K bit-exact target verification), `main` integrates 4 drafter-side optimizations and updates the default drafter to **[`dari-ai/Qwen4-35B-A3B-DFlash2-Agent`](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent)** (Apache-2.0, drop-in 80-tensor replacement for `RadixArk/Qwen4-35B-A3B-Dflash2`):
+Strictly maintaining **zero target-model precision loss beyond NVFP4** (`0 B` extra VRAM, 100% full-248K bit-exact target verification), `v0.10.0` integrates 4 drafter-side optimizations, updates the default drafter to **[`dari-ai/Qwen4-35B-A3B-DFlash2-Agent`](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent)** (Apache-2.0, drop-in 80-tensor replacement for `RadixArk/Qwen4-35B-A3B-Dflash2`), and adds a **server-side single-SSE Pi Agent multi-session benchmark** (bypassing browser 6-connection HTTP/1.1 limits for `×1`–`×8` bursts with live prefill & prefix-cache telemetry):
 
 1. **P0 — `DFlash2-Agent` v3 Drafter**: Wins 3-way warmed A/B across every workload (`+101% ~ +112%` solo agent/tool-call speedup with zero code changes).
 2. **P1 — Zero-Extra-VRAM 5-Tier Dynamic Draft Vocab + Solo `M=7` Fused Zero-DRAM Top-16** (`PICO_DF2_VOCAB=2` ON by default): Dynamically slices the shared FP8 `lm_head` across `65K / 91K-ZH / 96K / 148K / 248K` tiers based on the last 64 tokens (`-1.02 ms/step`).
