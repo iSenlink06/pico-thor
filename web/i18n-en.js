@@ -92,6 +92,7 @@ window.BASALT_LOCALES.en = {
   "bench.maxTokens": "Max tokens / stream",
   "bench.temperature": "Temperature",
   "bench.thinking": "Thinking",
+  "bench.thinkingLevel": "Thinking Effort",
   "bench.startCtx": "Start context",
   "bench.empty": "Empty",
   "bench.flushCache": "Flush cache before wave",

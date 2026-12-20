@@ -92,6 +92,7 @@ window.BASALT_LOCALES.zh = {
   "bench.maxTokens": "每流最大 Token",
   "bench.temperature": "温度",
   "bench.thinking": "思考模式",
+  "bench.thinkingLevel": "思考等级",
   "bench.startCtx": "起始上下文",
   "bench.empty": "空",
   "bench.flushCache": "测前清前缀缓存",

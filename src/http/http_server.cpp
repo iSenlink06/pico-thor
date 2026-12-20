@@ -2369,6 +2369,7 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
         float temperature = 0.0f;
         float presence_penalty = 0.0f;
         bool thinking = false;
+        std::string thinking_level = "off";  // "off" | "low" | "high" | "xhigh"
         int32_t start_ctx = 0;
         bool flush_cache = true;
         std::vector<int32_t> sizes;
@@ -2405,7 +2406,17 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
         spec.temperature = std::clamp(opt_float(body, "temperature", 0.0f), 0.0f, 2.0f);
         const float def_pres = (spec.temperature > 0.0f) ? static_cast<float>(default_presence_penalty()) : 0.0f;
         spec.presence_penalty = opt_float(body, "presence_penalty", def_pres);
-        spec.thinking = opt_bool(body, "thinking", false);
+        spec.thinking_level = opt_str(body, "thinking_level", "");
+        for (char& ch : spec.thinking_level) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        if (spec.thinking_level == "off" || spec.thinking_level == "low" ||
+            spec.thinking_level == "high" || spec.thinking_level == "xhigh") {
+            spec.thinking = (spec.thinking_level != "off");
+        } else {
+            spec.thinking = opt_bool(body, "thinking", false);
+            spec.thinking_level = spec.thinking ? "high" : "off";
+        }
         int32_t raw_ctx = opt_int(body, "start_ctx", 0);
         spec.start_ctx = (raw_ctx > 0) ? std::clamp<int32_t>(raw_ctx, 256, std::max<int32_t>(256, max_ctx - 1024)) : 0;
         spec.flush_cache = opt_bool(body, "flush_cache", true);
@@ -2485,7 +2496,7 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
                 ChatEncodeOptions opts;
                 opts.add_generation_prompt = true;
                 opts.enable_thinking = thinking;
-                opts.reasoning_effort = thinking ? "high" : "off";
+                opts.reasoning_effort = thinking ? (spec.thinking_level != "off" ? spec.thinking_level : "high") : "off";
                 opts.preserve_thinking = true;
                 Qwen4ChatEncoder enc(self.tok_);
                 ojson msgs = ojson::array({ojson{{"role", "user"}, {"content", content}}});
