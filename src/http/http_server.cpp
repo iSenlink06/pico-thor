@@ -2845,12 +2845,12 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
                     int ok_cnt = 0;
                     int fail_cnt = 0;
                     int64_t total_comp = 0;
+                    int64_t total_dec_toks = 0;
                     int64_t total_steps = 0;
-                    double sum_stream_tps = 0.0;
+                    double sum_dec_s = 0.0;
                     double sum_ttft_ms = 0.0;
                     double sum_prompt = 0.0;
                     double sum_cached = 0.0;
-                    double first_ok_tps = 0.0;
                     bool have_bounds = false;
                     Clock::time_point min_first{};
                     Clock::time_point max_end{};
@@ -2859,17 +2859,18 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
                     for (const auto& o : outcomes) {
                         if (o.ok) {
                             const int32_t comp = o.stats.completion_tokens > 0 ? o.stats.completion_tokens : o.streamed_toks;
+                            const int32_t dec_toks = std::max<int32_t>(0, comp - 1);
                             const double ttft_ms = std::chrono::duration<double, std::milli>(o.t_first - o.t_submit).count();
                             const double dec_ms = (o.stats.decode_ms > 0.0)
                                 ? o.stats.decode_ms
                                 : std::max(1.0, std::chrono::duration<double, std::milli>(o.t_end - o.t_first).count());
-                            const double dec_tps = (comp > 1) ? (static_cast<double>(comp - 1) / (dec_ms / 1000.0)) : 0.0;
+                            const double ds = dec_ms / 1000.0;
 
-                            if (ok_cnt == 0) first_ok_tps = dec_tps;
                             ok_cnt += 1;
                             total_comp += comp;
+                            total_dec_toks += dec_toks;
                             total_steps += o.stats.verify_steps;
-                            sum_stream_tps += dec_tps;
+                            if (ds > 0.0 && dec_toks > 0) sum_dec_s += ds;
                             sum_ttft_ms += ttft_ms;
                             sum_prompt += static_cast<double>(o.stats.prompt_tokens);
                             sum_cached += static_cast<double>(o.stats.cached_tokens);
@@ -2892,9 +2893,13 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
                     const int next_pct = static_cast<int>(((wi + 1) * 100) / total_waves);
                     ojson res_obj;
                     if (ok_cnt > 0) {
-                        const double wall_dec_s = std::max(0.05, std::chrono::duration<double>(max_end - min_first).count());
-                        const double agg_tps = (c == 1 && ok_cnt == 1) ? first_ok_tps : (static_cast<double>(total_comp) / wall_dec_s);
-                        const double mean_tps = sum_stream_tps / ok_cnt;
+                        const double wall_dec_s = std::max(0.001, std::chrono::duration<double>(max_end - min_first).count());
+                        const double mean_tps = (sum_dec_s > 0.001 && total_dec_toks > 0)
+                            ? (static_cast<double>(total_dec_toks) / sum_dec_s)
+                            : 0.0;
+                        const double agg_tps = (c == 1 && ok_cnt == 1)
+                            ? mean_tps
+                            : ((wall_dec_s > 0.001 && total_dec_toks > 0) ? (static_cast<double>(total_dec_toks) / wall_dec_s) : 0.0);
                         const double mean_ttft = sum_ttft_ms / ok_cnt;
                         const double al = (total_steps > 0) ? (static_cast<double>(total_comp) / static_cast<double>(total_steps)) : 0.0;
                         const int32_t ctx_toks = static_cast<int32_t>(std::llround(sum_prompt / ok_cnt));
@@ -2996,7 +3001,7 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
                     gr.api = "bench";
                     gr.path = "/api/bench:prefill";
                     gr.prompt_ids = std::move(pids);
-                    gr.max_tokens = 4;
+                    gr.max_tokens = 1;
                     gr.temperature = 0.0f;
                     gr.top_p = 0.95f;
                     gr.top_k = 20;
@@ -3026,8 +3031,7 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
                         const int32_t ct = o.stats.cached_tokens;
                         const int32_t computed = std::max<int32_t>(0, pt - ct);
                         const double ttft_ms = std::chrono::duration<double, std::milli>(o.t_first - o.t_submit).count();
-                        const double pf_ms = (o.stats.prefill_ms > 0.0) ? o.stats.prefill_ms : ttft_ms;
-                        const double pf_tps = (computed > 0 && pf_ms > 0.0) ? (static_cast<double>(computed) / (pf_ms / 1000.0)) : 0.0;
+                        const double pf_tps = (computed > 0 && ttft_ms > 0.0) ? (static_cast<double>(computed) / (ttft_ms / 1000.0)) : 0.0;
                         res_obj = ojson{
                             {"targetTokens", sz},
                             {"promptTokens", pt},
