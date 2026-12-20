@@ -1,5 +1,5 @@
 #pragma once
-// Pure C++20 Anti-Loop Guardrails for pico-thor-qwen4 (Option 3 — Zero Weight / Zero Precision Loss):
+// Pure C++20 Anti-Loop Guardrails for pico-thor (Option 3 — Zero Weight / Zero Precision Loss):
 //   1. TokenClassTable: compact 1-byte/token metadata (DRY sequence breakers + ASCII digit runs)
 //   2. DryTracker:      exact llama.cpp-compatible DRY (Don't Repeat Yourself) n-gram penalty
 //   3. ThinkLoopGuard:  real-time <think> cycle detector (exact periodic cycles, digit-normalized

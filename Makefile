@@ -1,4 +1,4 @@
-CUDA13_DIR := $(CURDIR)/cuda13
+CUDA13_DIR := cuda13
 ifneq ($(wildcard $(CUDA13_DIR)/rt/bin/nvcc),)
 NVCC     ?= $(CUDA13_DIR)/rt/bin/nvcc
 else
@@ -6,9 +6,10 @@ NVCC     ?= nvcc
 endif
 CXX      ?= g++
 GENCODE  := -gencode arch=compute_110a,code=sm_110a
-CXXFLAGS := -O3 -std=c++20 -Wall -Wextra -Wno-unused-parameter -pthread
-NVFLAGS  := -O3 -std=c++20 $(GENCODE) --use_fast_math -lineinfo \
-            -Xcompiler "-O3 -pthread -fopenmp -Wall -Wno-unused-parameter -Wno-sign-compare" \
+LINEINFO ?=
+CXXFLAGS := -O3 -std=c++20 -Wall -Wextra -Wno-unused-parameter -pthread -ffile-prefix-map=$(CURDIR)=.
+NVFLAGS  := -ccbin $(CXX) -O3 -std=c++20 $(GENCODE) --use_fast_math $(LINEINFO) \
+            -Xcompiler "-O3 -pthread -fopenmp -Wall -Wno-unused-parameter -Wno-sign-compare -ffile-prefix-map=$(CURDIR)=." \
             -Xptxas -v
 
 EXTRA_LIB :=
@@ -56,9 +57,11 @@ OBJS := $(patsubst $(SRC_DIR)/%.cu,$(BUILD_DIR)/%.o,$(CU_SRCS)) \
 
 TARGET := $(BUILD_DIR)/pico-qwen4
 
-.PHONY: all clean dirs test-loader test-antiloop
+.PHONY: all clean dirs qwen4 muse muse-dirs test-loader test-antiloop test-spec-tree test-muse
 
-all: dirs $(TARGET)
+all: qwen4 muse
+
+qwen4: dirs $(TARGET)
 
 dirs:
 	@mkdir -p $(BUILD_DIR)/kernels $(BUILD_DIR)/http
@@ -82,7 +85,7 @@ $(BUILD_DIR)/%.o: $(SRC_DIR)/%.cpp $(HDRS) | dirs
 	$(CXX) $(CXXFLAGS) -fopenmp -I$(SRC_DIR) -c $< -o $@
 
 $(TARGET): $(OBJS)
-	$(NVCC) $(GENCODE) $(OBJS) -o $@ $(LDFLAGS)
+	$(NVCC) -ccbin $(CXX) $(GENCODE) $(OBJS) -o $@ $(LDFLAGS)
 
 # Host-only unit test for safetensors index + PLE n-gram disk reader (runs on Mac or Thor)
 test-loader: dirs $(SRC_DIR)/safetensors.cpp $(SRC_DIR)/test_loader.cpp
@@ -98,5 +101,36 @@ test-antiloop: dirs $(SRC_DIR)/antiloop.hpp tests/test_antiloop.cpp
 test-spec-tree: dirs $(SRC_DIR)/spec_tree.hpp tests/test_spec_tree.cpp
 	$(CXX) $(CXXFLAGS) -I$(SRC_DIR) tests/test_spec_tree.cpp -o $(BUILD_DIR)/test_spec_tree
 	./$(BUILD_DIR)/test_spec_tree
+# ============================================================================
+# Meta Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 Native sm_110a Target (build/pico-muse)
+# ============================================================================
+MUSE_DIR      := muse
+MUSE_HDRS     := $(wildcard $(MUSE_DIR)/*.cuh $(MUSE_DIR)/*.hpp) $(SRC_DIR)/safetensors.hpp
+MUSE_CU_SRCS  := $(MUSE_DIR)/weights.cu $(MUSE_DIR)/kernels.cu $(MUSE_DIR)/engine.cu $(MUSE_DIR)/main.cu
+MUSE_CU_OBJS  := $(patsubst $(MUSE_DIR)/%.cu,$(BUILD_DIR)/muse/%.o,$(MUSE_CU_SRCS))
+MUSE_CPP_OBJS := $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/muse/tokenizer.o
+MUSE_TARGET   := $(BUILD_DIR)/pico-muse
+
+muse-dirs:
+	@mkdir -p $(BUILD_DIR)/muse
+
+$(BUILD_DIR)/muse/%.o: $(MUSE_DIR)/%.cpp $(MUSE_HDRS) | muse-dirs
+	$(CXX) $(CXXFLAGS) -fopenmp -I$(SRC_DIR) -I$(MUSE_DIR) -Ithird_party -c $< -o $@
+
+$(BUILD_DIR)/muse/%.o: $(MUSE_DIR)/%.cu $(MUSE_HDRS) | muse-dirs
+	$(NVCC) $(NVFLAGS) -ccbin $(CXX) -I$(SRC_DIR) -I$(MUSE_DIR) -Ithird_party -c $< -o $@
+
+$(MUSE_TARGET): $(MUSE_CPP_OBJS) $(MUSE_CU_OBJS)
+	$(NVCC) -ccbin $(CXX) $(GENCODE) $(MUSE_CPP_OBJS) $(MUSE_CU_OBJS) -o $@ $(EXTRA_LIB) $(RPATH_FLAGS) -Xlinker --no-as-needed -lcuda -Xlinker --as-needed -lcublas -lcublasLt -lcudart -lpthread -lgomp
+
+muse: muse-dirs $(MUSE_TARGET)
+
+# Host-only unit tests (ASan+UBSan safe, runs on Mac or Thor without CUDA)
+test-muse: muse-dirs $(MUSE_DIR)/tokenizer.cpp $(MUSE_DIR)/chat_template.hpp $(MUSE_DIR)/muse_tree.hpp tests/test_muse.cpp
+	$(CXX) -O1 -g -std=c++20 -Wall -Wextra -Wno-unused-parameter -fsanitize=address,undefined \
+		-I$(SRC_DIR) -I$(MUSE_DIR) -Ithird_party \
+		$(MUSE_DIR)/tokenizer.cpp tests/test_muse.cpp -o $(BUILD_DIR)/muse/test_muse
+	./$(BUILD_DIR)/muse/test_muse
+
 clean:
 	rm -rf $(BUILD_DIR)

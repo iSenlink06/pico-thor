@@ -1,5 +1,5 @@
 "use strict";
-/* Built-in sparkDash-inspired Decode & Prefill Benchmark Runner for pico-thor-qwen4.
+/* Built-in sparkDash-inspired Decode & Prefill Benchmark Runner for pico-thor.
    Streams live progress over a single POST /api/bench SSE connection while the C++ server
    submits true concurrent in-process batches (bypassing browser HTTP/1.1 connection caps
    and pre-warming KV slots cleanly when startCtx > 0), keeping hero charts & Slots live. */

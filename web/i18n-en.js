@@ -294,7 +294,7 @@ window.BASALT_LOCALES.en = {
   "static.main.pricingAndTotals": "Pricing and totals",
   "static.main.requestsLinkTitle": "Every request with its input, answer and reasoning",
   "static.main.supportBasalt": "About Dashboard (Basalt MIT)",
-  "static.monitor.basaltRequests": "pico-thor-qwen4 Requests",
+  "static.monitor.basaltRequests": "pico-thor Requests",
   "static.monitor.requests": "Requests",
   "static.monitor.clearAll": "Clear all",
   "static.monitor.backToBasalt": "Back to Dashboard",

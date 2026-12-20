@@ -3032,7 +3032,7 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
                             {"promptTokens", pt},
                             {"cachedTokens", ct},
                             {"ttftMs", std::round(ttft_ms * 10.0) / 10.0},
-                            {"promptMs", std::round(pf_ms * 10.0) / 10.0},
+                            {"promptMs", std::round(ttft_ms * 10.0) / 10.0},
                             {"prefillTps", std::round(pf_tps * 10.0) / 10.0},
                             {"progressPct", next_pct},
                             {"error", nullptr},
@@ -3787,7 +3787,7 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
 
     svr.Get("/api/extra/version", [&self](const httplib::Request&, httplib::Response& res) {
         auto info = self.runner_.info();
-        send_json(res, 200, ojson{{"version", info.version}, {"commit", info.commit}, {"engine", "pico-thor-qwen4"}});
+        send_json(res, 200, ojson{{"version", info.version}, {"commit", info.commit}, {"engine", "pico-thor"}});
     });
 
     svr.Get("/api/state/stream", [this, &self](const httplib::Request& req, httplib::Response& res) {
@@ -3911,10 +3911,10 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
         return ojson{
             {"id", id},
             {"display_name", id},
-            {"description", "Qwen4-35B-A3B-NVFP4 on NVIDIA DRIVE Thor (pico-thor-qwen4, 262K ctx, tools, vision, reasoning)"},
+            {"description", "Qwen4-35B-A3B-NVFP4 on NVIDIA DRIVE Thor (pico-thor, 262K ctx, tools, vision, reasoning)"},
             {"object", "model"},
             {"created", 1740000000},
-            {"owned_by", "pico-thor-qwen4"},
+            {"owned_by", "pico-thor"},
             {"max_model_len", info.max_context},
             {"root", info.model_dir},
             {"capabilities", ojson{

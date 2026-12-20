@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Comprehensive end-to-end verification suite for pico-thor-qwen4 pure-C++ HTTP/SSE server
+Comprehensive end-to-end verification suite for pico-thor pure-C++ HTTP/SSE server
 and built-in Basalt Web UI (zero third-party Python dependencies).
 
 Usage:
-  python3 tests/test_sglang_api.py http://192.168.100.124:8000 [assets/banner.png]
+  python3 tests/test_sglang_api.py http://127.0.0.1:8000 [assets/banner.png]
 """
 from __future__ import annotations
 
@@ -86,12 +86,12 @@ def check(name: str, fn):
 
 
 def main():
-    print(f"=== Testing pure-C++ pico-thor-qwen4 at {BASE} ===", flush=True)
+    print(f"=== Testing pure-C++ pico-thor at {BASE} ===", flush=True)
 
     # 1. Static Basalt Web UI
     def t_web_static():
         for p, needle in [
-            ("/", b"pico-thor-qwen4"),
+            ("/", b"pico-thor"),
             ("/api-monitor", b"monitor.js"),
             ("/monitor", b"monitor.js"),
             ("/web/app.js", b"connectState"),

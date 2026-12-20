@@ -8,8 +8,8 @@ set -euo pipefail
 # Works even on a brand-new stock CUDA 12.x DRIVE OS Thor without nvcc, g++, or curl.
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-REPO="${PICO_GH_REPO:-tu95/pico-thor-qwen4}"
-VERSION="${PICO_RELEASE_TAG:-v0.10.0}"
+REPO="${PICO_GH_REPO:-tu95/pico-thor}"
+VERSION="${PICO_RELEASE_TAG:-v0.11.0}"
 MIRROR="${PICO_GH_MIRROR:-}"
 WITH_TOOLKIT=0
 KEEP_BINARY=0
@@ -21,9 +21,10 @@ usage() {
 Usage: $(basename "$0") [options]
 
 Download and install the self-contained CUDA 13.5.1 compat + cuBLAS 13.11.0.59 runtime
-and prebuilt pico-qwen4 binary from GitHub Release into:
+and prebuilt pico-thor engine binaries from GitHub Release into:
   ${ROOT_DIR}/cuda13/
   ${ROOT_DIR}/build/pico-qwen4
+  ${ROOT_DIR}/build/pico-muse
 
 Options:
   --with-toolkit       Also install the optional offline nvcc 13.5 compiler toolkit
@@ -35,8 +36,8 @@ Options:
   -h, --help           Show this help message
 
 Environment overrides:
-  PICO_GH_REPO         GitHub repository (default: tu95/pico-thor-qwen4)
-  PICO_RELEASE_TAG     Release tag (default: v0.10.0)
+  PICO_GH_REPO         GitHub repository (default: tu95/pico-thor)
+  PICO_RELEASE_TAG     Release tag (default: v0.11.0)
   PICO_GH_MIRROR       Optional URL prefix (e.g. https://gh-proxy.com/)
 EOF
 }
@@ -82,7 +83,7 @@ download_file() {
         "$PYTHON_BIN" - "$url" "$dst" <<'PY'
 import sys, urllib.request
 url, dst = sys.argv[1], sys.argv[2]
-req = urllib.request.Request(url, headers={"User-Agent": "pico-thor-qwen4-setup"})
+req = urllib.request.Request(url, headers={"User-Agent": "pico-thor-setup"})
 with urllib.request.urlopen(req, timeout=300) as r, open(dst, "wb") as f:
     total = int(r.headers.get("Content-Length", "0") or 0)
     done = 0
@@ -186,17 +187,19 @@ fi
 rm -rf "$ROOT_DIR/cuda13"
 mv "$EXTRACT_DIR/cuda13" "$ROOT_DIR/cuda13"
 
-if [[ -f "$EXTRACT_DIR/bin/pico-qwen4" ]]; then
-    mkdir -p "$ROOT_DIR/build"
-    if [[ "$KEEP_BINARY" -eq 1 && -x "$ROOT_DIR/build/pico-qwen4" ]]; then
-        echo "[setup_cuda13_thor] Keeping existing ${ROOT_DIR}/build/pico-qwen4 (--keep-binary)."
-    else
-        rm -f "$ROOT_DIR/build/pico-qwen4"
-        cp -a "$EXTRACT_DIR/bin/pico-qwen4" "$ROOT_DIR/build/pico-qwen4"
-        chmod +x "$ROOT_DIR/build/pico-qwen4"
-        echo "[setup_cuda13_thor] Installed prebuilt binary -> ${ROOT_DIR}/build/pico-qwen4"
+for _bin in pico-qwen4 pico-muse; do
+    if [[ -f "$EXTRACT_DIR/bin/$_bin" ]]; then
+        mkdir -p "$ROOT_DIR/build"
+        if [[ "$KEEP_BINARY" -eq 1 && -x "$ROOT_DIR/build/$_bin" ]]; then
+            echo "[setup_cuda13_thor] Keeping existing ${ROOT_DIR}/build/$_bin (--keep-binary)."
+        else
+            rm -f "$ROOT_DIR/build/$_bin"
+            cp -a "$EXTRACT_DIR/bin/$_bin" "$ROOT_DIR/build/$_bin"
+            chmod +x "$ROOT_DIR/build/$_bin"
+            echo "[setup_cuda13_thor] Installed prebuilt binary -> ${ROOT_DIR}/build/$_bin"
+        fi
     fi
-fi
+done
 
 # Generate helper env script for interactive shells
 cat > "$ROOT_DIR/cuda13/env.sh" <<'EOF'
@@ -225,7 +228,10 @@ done
 echo ""
 echo "[setup_cuda13_thor] Done! Installed self-contained CUDA 13 + cuBLAS 13.11 runtime (${VERSION}):"
 echo "  Runtime dir:   ${ROOT_DIR}/cuda13"
-echo "  Binary:        ${ROOT_DIR}/build/pico-qwen4"
+echo "  Binaries:      ${ROOT_DIR}/build/pico-qwen4"
+if [[ -x "$ROOT_DIR/build/pico-muse" ]]; then
+    echo "                 ${ROOT_DIR}/build/pico-muse"
+fi
 if [[ -x "$ROOT_DIR/cuda13/rt/bin/nvcc" ]]; then
     echo "  nvcc toolkit:  ${ROOT_DIR}/cuda13/rt/bin/nvcc"
 fi
@@ -237,4 +243,4 @@ if [[ -x "$ROOT_DIR/cuda13/rt/bin/nvcc" ]]; then
     echo "  2) Optional rebuild from source:"
     echo "       make -j\$(nproc)"
 fi
-echo "  3) serve-qwen4.sh and install_service.sh automatically detect ./cuda13/."
+echo "  3) serve-qwen4.sh, serve-muse.sh, and install_service.sh automatically detect ./cuda13/."

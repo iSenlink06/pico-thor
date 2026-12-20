@@ -1,6 +1,6 @@
 #pragma once
 // P1 Dynamic Draft Vocabulary Subset + P2 Online Suffix Automaton Tree Fusion +
-// P3 Per-Step Expected-Gain Dynamic Tree Width for pico-thor-qwen4.
+// P3 Per-Step Expected-Gain Dynamic Tree Width for pico-thor.
 //
 // Precision guarantee: 100% ZERO target-model precision loss.
 // All logic operates strictly on the speculative drafter's proposal set / tree

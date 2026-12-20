@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standardized HTTP streaming benchmark harness for pico-thor-qwen4 on NVIDIA DRIVE Thor."""
+"""Standardized HTTP streaming benchmark harness for pico-thor on NVIDIA DRIVE Thor."""
 import argparse
 import concurrent.futures
 import json

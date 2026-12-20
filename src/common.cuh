@@ -1,5 +1,5 @@
 #pragma once
-// pico-thor-qwen4: Pure CUDA C++ / PTX (sm_110a) direct-safetensors inference engine
+// pico-thor: Pure CUDA C++ / PTX (sm_110a) direct-safetensors inference engine
 // for RadixArk/Qwen4-35B-A3B-NVFP4 + RadixArk/Qwen4-35B-A3B-Dflash2 on NVIDIA DRIVE Thor.
 
 #include <cuda_runtime.h>

@@ -614,7 +614,7 @@ function drawHw(hw, st, hist, eng) {
     [esc(BTI18N.t('gpu.slots')), esc(slotsStr)],
     [esc(BTI18N.t('gpu.precision')), esc(prec)],
     [esc(BTI18N.t('hardware.uptime')), esc(uptime())],
-    eng.version ? ["pico-thor-qwen4", `${esc(eng.version)}${eng.commit ? ` <span class="u">${esc(eng.commit)}</span>` : ""}`] : null,
+    eng.version ? ["pico-thor", `${esc(eng.version)}${eng.commit ? ` <span class="u">${esc(eng.commit)}</span>` : ""}`] : null,
   ]);
   html($("#p-hw"), `<div class="hw-gpu-only"><div class="gpu one"><div class="gh"><span class="gn">${esc(title)}</span><span class="gm">${gpuMeta(g)}</span></div>`
     + charts
