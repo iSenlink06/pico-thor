@@ -1,9 +1,4 @@
-// CROSS-REPO PROTOCOL & WEB CONSOLE PARITY RULE (MANDATORY):
-// Keep all HTTP/SSE Agent protocols (/v1/chat/completions, /v1/completions, /v1/messages,
-// /v1/messages/count_tokens, /v1/responses, /v1/responses/input_tokens, /v1/models, SGLang ops,
-// Claude Code probes, headers, error envelopes) and built-in Web Console / API key management
-// strictly synchronized 1:1 with sibling repository `https://github.com/tu95/sparking`
-// (`ds41f-4xgx10-switchless/frontend/src/agents.rs`, `engine/webui/webui_server.cpp`, `web/`).
+// Unified Single-Port (:8000) HTTP/SSE Web Console, Benchmark Runner & Multi-Protocol Agent Gateway.
 #include "http_server.hpp"
 #include "vision_prep.hpp"
 
