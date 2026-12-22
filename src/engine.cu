@@ -1,4 +1,5 @@
 #include "engine.cuh"
+#include "pp_peak.hpp"
 
 #include <algorithm>
 #include <array>
@@ -544,6 +545,7 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
     CUBLAS_CHECK(cublasCreate(&cublas_main_));
     CUBLAS_CHECK(cublasSetStream(cublas_main_, stream_main_));
 
+    reset_prefill_expand_caches();
     std::string df_dir = cfg_.enable_dflash ? cfg_.dflash2_dir : "";
     if (!weights_.load(cfg_.target_dir, df_dir, cfg_.lora_dir, cfg_.dense_dtype, err, cfg_.enable_vision)) return false;
 
@@ -577,25 +579,61 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
         per_layer += align256(4 * kIdxHeadDim * 2); // idx_k_tail
         per_layer += align256(kDfBlock * kIdxHeadDim * 2); // idx_k_verify_raw
 
-        sl.qsa_kv_pool.alloc(per_layer * kQsaLayers);
-        uint8_t* base = sl.qsa_kv_pool.as<uint8_t>();
-        for (int ql = 0; ql < kQsaLayers; ++ql) {
-            uint8_t* p = base + (size_t)ql * per_layer;
-            QsaLayerCache& qc = sl.qsa_cache[ql];
-            qc.kv_dtype = cfg_.kv_dtype;
-            qc.max_ctx  = mc;
-            if (cfg_.kv_dtype == KvDType::FP8) {
-                qc.k_fp8   = p; p += align256(kv_elems);
-                qc.v_fp8   = p; p += align256(kv_elems);
-                qc.k_scale = reinterpret_cast<__half*>(p); p += align256(sc_elems * 2);
-                qc.v_scale = reinterpret_cast<__half*>(p); p += align256(sc_elems * 2);
-            } else {
-                qc.k_bf16  = reinterpret_cast<__nv_bfloat16*>(p); p += align256(kv_elems * 2);
-                qc.v_bf16  = reinterpret_cast<__nv_bfloat16*>(p); p += align256(kv_elems * 2);
+        const int pp_stage = std::getenv("PICO_PP_STAGE") ? std::atoi(std::getenv("PICO_PP_STAGE")) : 0;
+        if (pp_stage == 1 || pp_stage == 2) {
+            static_assert(kQsaLayers == 10 && qsa_idx_of(19) == 4 && qsa_idx_of(23) == 5);
+            const bool second = (pp_stage == 2);
+            const size_t stub = align256(4 * kIdxHeadDim * 2);
+            sl.qsa_kv_pool.alloc((per_layer + stub) * 5);
+            uint8_t* base = sl.qsa_kv_pool.as<uint8_t>();
+            for (int ql = 0; ql < kQsaLayers; ++ql) {
+                if ((ql >= 5) != second) {
+                    auto& blank = sl.qsa_cache[ql];
+                    blank.kv_dtype = cfg_.kv_dtype;
+                    blank.max_ctx = 0;
+                    auto* b = base + 5 * per_layer + (ql % 5) * stub;
+                    blank.idx_k_tail = reinterpret_cast<__nv_bfloat16*>(b);
+                    CUDA_CHECK(cudaMemset(b, 0, stub));
+                    continue;
+                }
+                uint8_t* p = base + static_cast<size_t>(ql % 5) * per_layer;
+                QsaLayerCache& qc = sl.qsa_cache[ql];
+                qc.kv_dtype = cfg_.kv_dtype;
+                qc.max_ctx  = mc;
+                if (cfg_.kv_dtype == KvDType::FP8) {
+                    qc.k_fp8   = p; p += align256(kv_elems);
+                    qc.v_fp8   = p; p += align256(kv_elems);
+                    qc.k_scale = reinterpret_cast<__half*>(p); p += align256(sc_elems * 2);
+                    qc.v_scale = reinterpret_cast<__half*>(p); p += align256(sc_elems * 2);
+                } else {
+                    qc.k_bf16  = reinterpret_cast<__nv_bfloat16*>(p); p += align256(kv_elems * 2);
+                    qc.v_bf16  = reinterpret_cast<__nv_bfloat16*>(p); p += align256(kv_elems * 2);
+                }
+                qc.idx_k_comp       = reinterpret_cast<__nv_bfloat16*>(p); p += align256(idx_elems * 2);
+                qc.idx_k_tail       = reinterpret_cast<__nv_bfloat16*>(p); p += align256(4 * kIdxHeadDim * 2);
+                qc.idx_k_verify_raw = reinterpret_cast<__nv_bfloat16*>(p);
             }
-            qc.idx_k_comp       = reinterpret_cast<__nv_bfloat16*>(p); p += align256(idx_elems * 2);
-            qc.idx_k_tail       = reinterpret_cast<__nv_bfloat16*>(p); p += align256(4 * kIdxHeadDim * 2);
-            qc.idx_k_verify_raw = reinterpret_cast<__nv_bfloat16*>(p);
+        } else {
+            sl.qsa_kv_pool.alloc(per_layer * kQsaLayers);
+            uint8_t* base = sl.qsa_kv_pool.as<uint8_t>();
+            for (int ql = 0; ql < kQsaLayers; ++ql) {
+                uint8_t* p = base + (size_t)ql * per_layer;
+                QsaLayerCache& qc = sl.qsa_cache[ql];
+                qc.kv_dtype = cfg_.kv_dtype;
+                qc.max_ctx  = mc;
+                if (cfg_.kv_dtype == KvDType::FP8) {
+                    qc.k_fp8   = p; p += align256(kv_elems);
+                    qc.v_fp8   = p; p += align256(kv_elems);
+                    qc.k_scale = reinterpret_cast<__half*>(p); p += align256(sc_elems * 2);
+                    qc.v_scale = reinterpret_cast<__half*>(p); p += align256(sc_elems * 2);
+                } else {
+                    qc.k_bf16  = reinterpret_cast<__nv_bfloat16*>(p); p += align256(kv_elems * 2);
+                    qc.v_bf16  = reinterpret_cast<__nv_bfloat16*>(p); p += align256(kv_elems * 2);
+                }
+                qc.idx_k_comp       = reinterpret_cast<__nv_bfloat16*>(p); p += align256(idx_elems * 2);
+                qc.idx_k_tail       = reinterpret_cast<__nv_bfloat16*>(p); p += align256(4 * kIdxHeadDim * 2);
+                qc.idx_k_verify_raw = reinterpret_cast<__nv_bfloat16*>(p);
+            }
         }
 
         if (weights_.dflash2.loaded) {

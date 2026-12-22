@@ -1,5 +1,8 @@
 #include "moe_nvfp4.cuh"
 #include "dense.cuh"
+#include "../pp_peak.hpp"
+#include "hist.cuh"
+#include <unordered_map>
 #include "hc4.cuh"
 
 #include <cuda.h>
@@ -10,6 +13,8 @@
 #include <unordered_map>
 
 namespace pico {
+static std::unordered_map<const uint8_t*, GpuBuf> g_expanded_shgu;
+void reset_moe_expand_cache() { g_expanded_shgu.clear(); }
 namespace {
 
 // ============================================================================
@@ -6842,9 +6847,9 @@ void run_moe_prefill_tcgen05_nvfp4(cublasHandle_t cublas,
         const char* e = std::getenv("PICO_MOE_HYBRID_THRESH");
         return e ? std::atoi(e) : -1;
     }();
-    const int moe_hybrid_thresh = (moe_hybrid_thresh_env >= 0)
-        ? moe_hybrid_thresh_env
-        : ((moe_opt_mode == 9) ? 96 : 48);
+    const int moe_hybrid_thresh = (peak_cfg.threshold > 0)
+        ? peak_cfg.threshold
+        : ((moe_hybrid_thresh_env >= 0) ? moe_hybrid_thresh_env : ((moe_opt_mode == 9) ? 96 : 48));
     static const int moe_n_streams_env = []() {
         const char* e = std::getenv("PICO_MOE_STREAMS");
         if (!e) return 0; // auto: 2 streams for T>=3072 (L2-friendly), 4 streams for smaller T
@@ -6881,12 +6886,21 @@ void run_moe_prefill_tcgen05_nvfp4(cublasHandle_t cublas,
         // Eliminates 2x full-T x_in DRAM re-reads + 48 MiB router_logits/y_gu DRAM traffic (-535 ms on 260K, 0-ULP exact!)
         __nv_bfloat16* w_gu      = fp8_scratch;
         __nv_bfloat16* y_gu_tile = fp8_scratch + (size_t)(2 * kSharedFF) * kHidden;
+        bool conv_shgu = true;
+        if (peak_cfg.expand && T >= 512) {
+            auto& sp = g_expanded_shgu[w.shared_gate.fp8];
+            conv_shgu = !sp.ptr;
+            if (conv_shgu) sp.alloc(static_cast<size_t>(2 * kSharedFF) * kHidden * 2);
+            w_gu = sp.as<__nv_bfloat16>();
+        }
         m0();
-        const int n_deq_u4 = (2 * kSharedFF) * (kHidden >> 4);
-        k_dequant_fp8_pair_to_bf16_v8<<<(n_deq_u4 + 255) / 256, 256, 0, stream>>>(
-            w.shared_gate.fp8, w.shared_gate.row_scale,
-            w.shared_up.fp8,   w.shared_up.row_scale,
-            w_gu);
+        if (conv_shgu) {
+            const int n_deq_u4 = (2 * kSharedFF) * (kHidden >> 4);
+            k_dequant_fp8_pair_to_bf16_v8<<<(n_deq_u4 + 255) / 256, 256, 0, stream>>>(
+                w.shared_gate.fp8, w.shared_gate.row_scale,
+                w.shared_up.fp8,   w.shared_up.row_scale,
+                w_gu);
+        }
         m1(t_shgu);
 
         for (int t0 = 0; t0 < T; t0 += l2_prep_tile) {
@@ -6929,8 +6943,13 @@ void run_moe_prefill_tcgen05_nvfp4(cublasHandle_t cublas,
 
     m0();
     const int n_pairs = T * kTopK;
-    k_moe_count_and_prefix<<<1, 256, 0, stream>>>(
-        ws.topk_ids, ws.exp_cnt, ws.exp_off, ws.exp_cur, ws.active_exp, ws.num_active, n_pairs);
+    if (peak_cfg.hist && T >= 512 && n_pairs < 65536) {
+        k_pp_hist<<<1, 512, 0, stream>>>(
+            ws.topk_ids, ws.exp_cnt, ws.exp_off, ws.exp_cur, ws.active_exp, ws.num_active, n_pairs);
+    } else {
+        k_moe_count_and_prefix<<<1, 256, 0, stream>>>(
+            ws.topk_ids, ws.exp_cnt, ws.exp_off, ws.exp_cur, ws.active_exp, ws.num_active, n_pairs);
+    }
     k_moe_scatter_pairs<<<(n_pairs + 255) / 256, 256, 0, stream>>>(
         ws.topk_ids, ws.topk_weights, ws.exp_cur, ws.sorted_tok, ws.sorted_w, ws.pair_to_sorted, n_pairs);
     m1(t_cs);
@@ -7106,12 +7125,21 @@ void run_moe_prefill_tcgen05_nvfp4(cublasHandle_t cublas,
             if (use_merged_shgu) {
                 __nv_bfloat16* w_gu = fp8_scratch;
                 __nv_bfloat16* y_gu = fp8_scratch + (size_t)(2 * kSharedFF) * kHidden;
-                const int n_deq_u4  = (2 * kSharedFF) * (kHidden >> 4);
+                bool conv_shgu = true;
+                if (peak_cfg.expand && T >= 512) {
+                    auto& sp = g_expanded_shgu[w.shared_gate.fp8];
+                    conv_shgu = !sp.ptr;
+                    if (conv_shgu) sp.alloc(static_cast<size_t>(2 * kSharedFF) * kHidden * 2);
+                    w_gu = sp.as<__nv_bfloat16>();
+                }
                 m0();
-                k_dequant_fp8_pair_to_bf16_v8<<<(n_deq_u4 + 255) / 256, 256, 0, stream>>>(
-                    w.shared_gate.fp8, w.shared_gate.row_scale,
-                    w.shared_up.fp8,   w.shared_up.row_scale,
-                    w_gu);
+                if (conv_shgu) {
+                    const int n_deq_u4  = (2 * kSharedFF) * (kHidden >> 4);
+                    k_dequant_fp8_pair_to_bf16_v8<<<(n_deq_u4 + 255) / 256, 256, 0, stream>>>(
+                        w.shared_gate.fp8, w.shared_gate.row_scale,
+                        w.shared_up.fp8,   w.shared_up.row_scale,
+                        w_gu);
+                }
                 bf16_linear(cublas, w_gu, x_in, y_gu, T, 2 * kSharedFF, kHidden, stream, false);
                 m1(t_shgu);
                 m0();

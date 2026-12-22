@@ -3616,9 +3616,12 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
     // ---- Health & SGLang / Basalt Status & Ops ----
     auto handle_health = [&self](const httplib::Request&, httplib::Response& res) {
         bool ok = self.runner_.is_alive();
+        auto info = self.runner_.info();
         send_json(res, ok ? 200 : 503, ojson{
             {"status", ok ? "ok" : "unavailable"},
+            {"version", info.version},
             {"model", self.cfg_.alias},
+            {"pp_stage", info.pp_stage},
             {"api_key", !self.cfg_.api_key.empty()},
         });
     };
@@ -3664,6 +3667,8 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
             {"lora", info.has_lora},
             {"kv_dtype", info.kv_dtype},
             {"dense_dtype", info.dense_dtype},
+            {"pp_stage", info.pp_stage},
+            {"pp_split", info.pp_split},
         });
     });
 
@@ -3684,6 +3689,8 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
             {"enable_dflash", info.enable_dflash},
             {"enable_vision", info.enable_vision},
             {"has_lora", info.has_lora},
+            {"pp_stage", info.pp_stage},
+            {"pp_split", info.pp_split},
             {"gpu_name", info.gpu_name},
             {"cuda_version", info.cuda_version},
             {"live_state", tel.live_state},

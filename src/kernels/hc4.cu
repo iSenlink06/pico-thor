@@ -1,10 +1,14 @@
 #include "hc4.cuh"
 #include "dense.cuh"
+#include "../pp_peak.hpp"
+#include <unordered_map>
 #include <cuda.h>
 #include <mutex>
 #include <unordered_map>
 
 namespace pico {
+static std::unordered_map<const uint8_t*, GpuBuf> g_expanded_hc4_down;
+void reset_down_cache() { g_expanded_hc4_down.clear(); }
 namespace {
 
 // Vectorized uint4 Group=2048 RMSNorm (1 + weight) across [T, 4, 2048] (+ optional L2-hot FP16 mirror!).
@@ -7420,10 +7424,19 @@ void hc4_inject_and_mix(cublasHandle_t cublas,
             }();
             __nv_bfloat16* w_down_bf16 = nullptr;
             if (!hc4_down_fp8 && hc4_down_tc05_env != 2 && hc4_down_tc05_env != 5 && next_hc.down.dtype == DenseDType::FP8 && fp8_scratch != nullptr) {
+                bool convert = true;
                 w_down_bf16 = fp8_scratch + (24ull << 20);
+                if (peak_cfg.expand && T >= 512 && next_hc.down.N == 256 && next_hc.down.K == 8192) {
+                    auto& slot = g_expanded_hc4_down[next_hc.down.fp8];
+                    convert = !slot.ptr;
+                    if (convert) slot.alloc(static_cast<size_t>(256) * 8192 * 2);
+                    w_down_bf16 = slot.as<__nv_bfloat16>();
+                }
                 m0();
-                fp8_dequant_to_bf16(next_hc.down.fp8, next_hc.down.row_scale, w_down_bf16,
-                                    next_hc.down.N, next_hc.down.K, stream);
+                if (convert) {
+                    fp8_dequant_to_bf16(next_hc.down.fp8, next_hc.down.row_scale, w_down_bf16,
+                                        next_hc.down.N, next_hc.down.K, stream);
+                }
                 m1(t_dn);
             }
             if (use_tc05_upmix) {

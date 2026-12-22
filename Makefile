@@ -41,6 +41,7 @@ CU_SRCS := \
 	$(SRC_DIR)/kernels/vision.cu \
 	$(SRC_DIR)/kv_l2_cache.cu \
 	$(SRC_DIR)/engine.cu \
+	$(SRC_DIR)/pp_pipeline.cu \
 	$(SRC_DIR)/http/pico_engine_runner.cu \
 	$(SRC_DIR)/main.cu
 

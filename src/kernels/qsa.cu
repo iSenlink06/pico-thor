@@ -1,5 +1,7 @@
 #include "qsa.cuh"
 #include "dense.cuh"
+#include "../pp_peak.hpp"
+#include <unordered_map>
 
 #include <cuda.h>
 #include <algorithm>
@@ -9,6 +11,8 @@
 #include <vector>
 
 namespace pico {
+static std::unordered_map<const uint8_t*, GpuBuf> g_expanded_kviqk;
+void reset_qsa_expand_cache() { g_expanded_kviqk.clear(); }
 namespace {
 
 // 25% partial NeoX RoPE helper (rotary_dim=64 -> pairs (d, d+32) for d=0..31, theta=1e7)
@@ -20556,9 +20560,18 @@ void qsa_forward(cublasHandle_t cublas,
             q_need_sc = dense_linear(cublas, w.q_proj, x_in, scratch_qgate, T, fp8_scratch, stream, false, true, in_precomputed_amax, pad16_ws);
             __nv_bfloat16* w_cat = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(fp8_scratch) + (128ull << 20));
             merged_kviqk_out     = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(fp8_scratch) + (136ull << 20));
-            fp8_dequant_to_bf16(w.k_proj.fp8,      w.k_proj.row_scale,      w_cat + (size_t)0 * kHidden,                 kQsaKVDim,   kHidden, stream);
-            fp8_dequant_to_bf16(w.v_proj.fp8,      w.v_proj.row_scale,      w_cat + (size_t)kQsaKVDim * kHidden,         kQsaKVDim,   kHidden, stream);
-            fp8_dequant_to_bf16(w.idx_qk_proj.fp8, w.idx_qk_proj.row_scale, w_cat + (size_t)(2 * kQsaKVDim) * kHidden,   kIdxProjDim, kHidden, stream);
+            bool conv_kviqk = true;
+            if (peak_cfg.expand && T >= 512) {
+                auto& sp = g_expanded_kviqk[w.k_proj.fp8];
+                conv_kviqk = !sp.ptr;
+                if (conv_kviqk) sp.alloc(static_cast<size_t>(kMergedKviqkN) * kHidden * 2);
+                w_cat = sp.as<__nv_bfloat16>();
+            }
+            if (conv_kviqk) {
+                fp8_dequant_to_bf16(w.k_proj.fp8,      w.k_proj.row_scale,      w_cat + (size_t)0 * kHidden,                 kQsaKVDim,   kHidden, stream);
+                fp8_dequant_to_bf16(w.v_proj.fp8,      w.v_proj.row_scale,      w_cat + (size_t)kQsaKVDim * kHidden,         kQsaKVDim,   kHidden, stream);
+                fp8_dequant_to_bf16(w.idx_qk_proj.fp8, w.idx_qk_proj.row_scale, w_cat + (size_t)(2 * kQsaKVDim) * kHidden,   kIdxProjDim, kHidden, stream);
+            }
             const int T_pad16 = (T + 15) & ~15;
             if ((T & 15) == 0 || (pad16_ws && (136ull << 20) + (size_t)T_pad16 * kMergedKviqkN * 2 <= kFp8ScratchBytes)) {
                 lt_bf16_gemm_bf16out(w_cat, x_in, merged_kviqk_out, T_pad16, kMergedKviqkN, kHidden, stream);
@@ -21569,9 +21582,18 @@ void qsa_forward_varlen(cublasHandle_t cublas,
             q_need_sc = dense_linear(cublas, w.q_proj, x_in, scratch_qgate, T_tot, fp8_scratch, stream, false, true, in_precomputed_amax, pad16_ws);
             __nv_bfloat16* w_cat = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(fp8_scratch) + (128ull << 20));
             merged_kviqk_out     = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(fp8_scratch) + (136ull << 20));
-            fp8_dequant_to_bf16(w.k_proj.fp8,      w.k_proj.row_scale,      w_cat + (size_t)0 * kHidden,                 kQsaKVDim,   kHidden, stream);
-            fp8_dequant_to_bf16(w.v_proj.fp8,      w.v_proj.row_scale,      w_cat + (size_t)kQsaKVDim * kHidden,         kQsaKVDim,   kHidden, stream);
-            fp8_dequant_to_bf16(w.idx_qk_proj.fp8, w.idx_qk_proj.row_scale, w_cat + (size_t)(2 * kQsaKVDim) * kHidden,   kIdxProjDim, kHidden, stream);
+            bool conv_kviqk = true;
+            if (peak_cfg.expand && T_tot >= 512) {
+                auto& sp = g_expanded_kviqk[w.k_proj.fp8];
+                conv_kviqk = !sp.ptr;
+                if (conv_kviqk) sp.alloc(static_cast<size_t>(kMergedKviqkN) * kHidden * 2);
+                w_cat = sp.as<__nv_bfloat16>();
+            }
+            if (conv_kviqk) {
+                fp8_dequant_to_bf16(w.k_proj.fp8,      w.k_proj.row_scale,      w_cat + (size_t)0 * kHidden,                 kQsaKVDim,   kHidden, stream);
+                fp8_dequant_to_bf16(w.v_proj.fp8,      w.v_proj.row_scale,      w_cat + (size_t)kQsaKVDim * kHidden,         kQsaKVDim,   kHidden, stream);
+                fp8_dequant_to_bf16(w.idx_qk_proj.fp8, w.idx_qk_proj.row_scale, w_cat + (size_t)(2 * kQsaKVDim) * kHidden,   kIdxProjDim, kHidden, stream);
+            }
             const int T_pad16 = (T_tot + 15) & ~15;
             if ((T_tot & 15) == 0 || pad16_ws) {
                 lt_bf16_gemm_bf16out(w_cat, x_in, merged_kviqk_out, T_pad16, kMergedKviqkN, kHidden, stream);

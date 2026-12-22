@@ -133,7 +133,10 @@ bool ModelWeights::load(const std::string& target_dir,
 
     SafetensorsRepo repo;
     if (!repo.open(target_dir, err)) return false;
-    if (!ple_disk.init(repo, err)) return false;
+    const int pp_stage = std::getenv("PICO_PP_STAGE") ? std::atoi(std::getenv("PICO_PP_STAGE")) : 0;
+    if (pp_stage != 2) {
+        if (!ple_disk.init(repo, err)) return false;
+    }
 
     FileCache fc(repo.files());
 
@@ -314,17 +317,18 @@ bool ModelWeights::load(const std::string& target_dir,
         embed_tokens = load_bf16_raw(mp + "embed_tokens.weight", (size_t)kVocab * kHidden);
         if (!embed_tokens) { cleanup(); return false; }
 
-        if (!load_dense(repo, fc, "lm_head.weight", kVocab, kHidden, lm_head, true)) {
-            cleanup(); return false;
-        }
-
-        final_hc.hc_norm = load_bf16_raw(mp + "hyper_connection_mixer.hc_norm.weight", kHCDim);
-        if (!final_hc.hc_norm) { cleanup(); return false; }
-        if (!load_dense(repo, fc, mp + "hyper_connection_mixer.input_mix_weight_down.weight", kHCRank, kHCDim, final_hc.down, true)) {
-            cleanup(); return false;
-        }
-        if (!load_dense(repo, fc, mp + "hyper_connection_mixer.input_mix_weight_up.weight", kHCDim, kHCRank, final_hc.up, true)) {
-            cleanup(); return false;
+        if (pp_stage != 1) {
+            if (!load_dense(repo, fc, "lm_head.weight", kVocab, kHidden, lm_head, true)) {
+                cleanup(); return false;
+            }
+            final_hc.hc_norm = load_bf16_raw(mp + "hyper_connection_mixer.hc_norm.weight", kHCDim);
+            if (!final_hc.hc_norm) { cleanup(); return false; }
+            if (!load_dense(repo, fc, mp + "hyper_connection_mixer.input_mix_weight_down.weight", kHCRank, kHCDim, final_hc.down, true)) {
+                cleanup(); return false;
+            }
+            if (!load_dense(repo, fc, mp + "hyper_connection_mixer.input_mix_weight_up.weight", kHCDim, kHCRank, final_hc.up, true)) {
+                cleanup(); return false;
+            }
         }
 
         auto load_hc = [&](const std::string& pfx, HC4Weights& h) -> bool {
@@ -336,12 +340,15 @@ bool ModelWeights::load(const std::string& target_dir,
             return true;
         };
 
-        // Load all 40 layers
+        // Load stage-active layers (Stage 1: 0..23, Stage 2: 20..39, Standalone: 0..39)
+        const int l_begin = (pp_stage == 2) ? 20 : 0;
+        const int l_end   = (pp_stage == 1) ? 24 : kLayers;
         std::vector<float> h_s2(kExperts);
         for (int l = 0; l < kLayers; ++l) {
             LayerWeights& lw = layers[l];
             lw.is_qsa = is_qsa_layer(l);
             lw.has_ple = (l == kPleLayer);
+            if (l < l_begin || l >= l_end) continue;
             const std::string lp = mp + "layers." + std::to_string(l) + ".";
 
             if (!load_hc(lp + "attn_hyper_connection.", lw.attn_hc)) { cleanup(); return false; }

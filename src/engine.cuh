@@ -165,6 +165,8 @@ struct SlotState {
 };
 
 class Engine {
+    friend struct PdBench;
+    friend struct PpImpl;
 public:
     Engine() = default;
     ~Engine();
@@ -377,6 +379,21 @@ public:
     KvL2Stats l2_cache_stats() const { return l2_cache_.stats(); }
 
 private:
+    void forward_pp(int stage,
+                    SlotState& slot,
+                    const int32_t* h_tokens,
+                    int T,
+                    int pos_start,
+                    bool update_state,
+                    bool capture_aux,
+                    bool compute_logits,
+                    bool logits_last_only,
+                    const uint16_t* preloaded_ple_host = nullptr,
+                    const ActiveSession* vis_sess = nullptr,
+                    const std::function<void()>& after_ple_cb = nullptr,
+                    const std::function<void()>& before_ple_cb = nullptr,
+                    int aux_start = 0);
+
     // Forward a contiguous span of tokens [0..T-1] for `slot` at `pos_start`.
     // If preloaded_ple_host != nullptr: uses pre-fetched PLE BF16 embeddings directly (0ms disk stall!).
     void forward_target(SlotState& slot,

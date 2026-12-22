@@ -9,7 +9,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="${PICO_GH_REPO:-tu95/pico-thor}"
-VERSION="${PICO_RELEASE_TAG:-v0.11.0}"
+VERSION="${PICO_RELEASE_TAG:-v0.12.0}"
 MIRROR="${PICO_GH_MIRROR:-}"
 WITH_TOOLKIT=0
 KEEP_BINARY=0
@@ -37,7 +37,7 @@ Options:
 
 Environment overrides:
   PICO_GH_REPO         GitHub repository (default: tu95/pico-thor)
-  PICO_RELEASE_TAG     Release tag (default: v0.11.0)
+  PICO_RELEASE_TAG     Release tag (default: v0.12.0)
   PICO_GH_MIRROR       Optional URL prefix (e.g. https://gh-proxy.com/)
 EOF
 }
@@ -243,4 +243,4 @@ if [[ -x "$ROOT_DIR/cuda13/rt/bin/nvcc" ]]; then
     echo "  2) Optional rebuild from source:"
     echo "       make -j\$(nproc)"
 fi
-echo "  3) serve-qwen4.sh, serve-muse.sh, and install_service.sh automatically detect ./cuda13/."
+echo "  3) serve-qwen4.sh, serve-qwen4-pp.sh, serve-muse.sh, and install_service.sh automatically detect ./cuda13/."

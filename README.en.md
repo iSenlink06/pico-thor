@@ -4,39 +4,59 @@
   <a href="README.md">简体中文</a> ·
   <b>English</b> ·
   <a href="DEPLOY_AGENT.md">Autonomous Agent Deploy Playbook</a> ·
-  <a href="https://github.com/tu95/pico-thor/releases">Releases (`v0.11.0`)</a>
+  <a href="https://github.com/tu95/pico-thor/releases">Releases (`v0.12.0`)</a>
 </p>
 
 # pico-thor
 
-A scratch-built pure CUDA C++20 / PTX dual-engine single-binary inference runtime and production HTTP server for **NVIDIA DRIVE Thor / Jetson Thor** (Blackwell `sm_110a`, 64 GiB unified LPDDR5X). **Zero PyTorch, zero Python runtime dependencies, zero OS reflashing** — loads raw Hugging Face Safetensors directly to run two flagship model architectures side-by-side in one repository:
+A scratch-built pure CUDA C++20 / PTX inference runtime and production HTTP/SSE server for **NVIDIA DRIVE Thor / Jetson Thor** (Blackwell `sm_110a`, 64 GiB unified LPDDR5X). **Zero PyTorch, zero Python runtime dependencies, zero OS reflashing** — loads raw Hugging Face Safetensors directly and supports **both Single-Thor standalone deployment AND Dual-Thor `PP=2` pipeline-parallel deployment** from the **exact same prebuilt release (`v0.12.0`)**:
 
-1. **`Qwen4-35B-A3B-NVFP4` (`build/pico-qwen4` · `./serve-qwen4.sh`)**: `256E top-8` MoE (`3B` active) + `QSA` sparse attention + `GDN` linear attention + `HC4` hyper-connections + **native BF16 27L ViT Multimodal Vision** + `DFlash2-Agent + Pairwise-DDTree + Online Suffix Automaton`, supporting `4×`–`8×262K` continuous batching, optional `OpenUncensored` rank-2 orthogonal abliteration LoRA (`416 KiB` VRAM), zero-disk-wear L2 GPU-RAM prefix caching, and a built-in GPU Web Console & Benchmark UI.
-2. **`Muse-Glimmer-1.5-30B-NVFP4` (`build/pico-muse` · `./serve-muse.sh`)**: Meta's 52-layer 30B Dense model (`39` SWA-2048 + `13` Full GQA-16 + Sandwich RMSNorm + Gated Attention) + **`1M (1,048,576)` 100% BF16 KV Cache** + `Wave-5b tcgen05` Prefill (`o_proj` reaches **`99.44%`** of silicon BF16 peak) + `5L DFlash-2 + 0-Bit Pairwise-DDTree + Online Suffix Automaton` (`B=16/32/48` dynamic CUDA Graphs) + **LoRA-free fused `OpenUncensored` 52-layer pre-postnorm orthogonal abliteration (`abliteration_edit.safetensors`)** + native `<atem:function_calls>` parallel multi-tool calling.
+1. **`Qwen4-35B-A3B-NVFP4` — Single-Thor Standalone & Dual-Thor `PP=2` Pipeline Parallel (Unified Binary `build/pico-qwen4`)**:
+   - **Single-Thor Mode (`1× Thor` · `./serve-qwen4.sh`)**: Runs the full `256E top-8` MoE (`3B` active) + `QSA` sparse attention + `GDN` linear attention + `HC4` hyper-connections + **native BF16 27L ViT Multimodal Vision** + `DFlash2-Agent + Pairwise-DDTree + Online Suffix Automaton` on a single board (`4×`–`6×262K` continuous batching, optional `OpenUncensored` rank-2 orthogonal LoRA in `416 KiB` VRAM, built-in GPU Web Console & Benchmark UI).
+   - **Dual-Thor `PP=2` Mode (`2× Thor` · `./serve-qwen4-pp.sh` over `2.5GbE / 5GbE / 10GbE`)**: Splits the 40 layers symmetrically across **Node 1 (`Stage 1 Worker`: L0..20 + PLE)** and **Node 2 (`Stage 2 Head`: L21..39 + 27L ViT + DFlash2-Agent + HTTP/WebUI `:8000`)** with `5+5` QSA KV pools, effortlessly hosting **`8 × 262,144` (`2.1M` total KV pool)** with `~12+ GiB` free VRAM per board. Powered by **Wave-C2 Unified-Memory `MSG_ZEROCOPY` + GPU-Fused 0-Bit Lossless Wire Codec** (`0.0 ms` CPU overhead, `-24.6%` wire bytes, startup `65,536`-pattern BF16 `memcmp == 0` self-test), reaching **`14,518.2 tok/s` `128K` cold prefill (`8.77s` for `128K`, `97.3%` of the 14-SM physical ceiling)**, **`167.2 tok/s`** solo `B=1` decode, and **`513.5 tok/s`** 4-way concurrent decode!
+2. **`Muse-Glimmer-1.5-30B-NVFP4` — Single-Thor `1M` Context (`build/pico-muse` · `./serve-muse.sh`)**: Meta's 52-layer 30B Dense model (`39` SWA-2048 + `13` Full GQA-16 + Sandwich RMSNorm + Gated Attention) + **`1M (1,048,576)` 100% BF16 KV Cache** + `Wave-5b tcgen05` Prefill (`o_proj` reaches **`99.44%`** of silicon BF16 peak) + `5L DFlash-2 + 0-Bit Pairwise-DDTree + Online Suffix Automaton` + **LoRA-free fused `OpenUncensored` 52-layer pre-postnorm orthogonal abliteration (`abliteration_edit.safetensors`)** + native `<atem:function_calls>` parallel tool calling.
 
-Both engines strictly enforce **zero precision loss beyond native NVFP4 weights** (`100% BIT-EXACT` greedy parity `0.000000`). Release `v0.11.0` bundles **both prebuilt `sm_110a` binaries (`pico-qwen4` + `pico-muse`) + user-space CUDA 13.5.1 runtime** for zero-compile setup even on stock CUDA 12.x car units without `g++`/`nvcc`, exposing native **OpenAI Chat / Completions** and **Anthropic Claude Code `/v1/messages`** endpoints out of the box.
+> **Zero-Precision-Loss Guarantee**: Every mode (Single-Thor and Dual-Thor `PP=2` inter-node wire transport) strictly preserves **100% native `NVFP4` weight precision with zero lossy re-quantization, zero low-rank truncation, and `100% BIT-EXACT` (`0.000000`) greedy parity**. Release `v0.12.0` bundles **prebuilt `sm_110a` binaries (`pico-qwen4` + `pico-muse`) + user-space CUDA 13.5.1 runtime** for zero-compile setup even on stock CUDA 12.x units, serving native **OpenAI `/v1/chat/completions`** and **Anthropic Claude Code `/v1/messages`** endpoints out of the box.
 
-| Engine Target | Architecture & Native Precision | Single-Thor Context & VRAM | Cold Prefill Speed | Decode / Agent Throughput |
+| Deployment Mode & Launcher | Architecture & Native Precision | Slots × Context & Per-Node VRAM | Cold Prefill Speed | Decode / Agent Throughput |
 | :--- | :--- | :--- | :--- | :--- |
-| **`pico-qwen4`**<br>(`src/`) | **Qwen4-35B-A3B-NVFP4** (MoE 3B act)<br>FP8 Dense/KV · BF16 QSA · 27L BF16 ViT | **`4×262K`** (`36.9G`) / **`6×262K`** (`42.6G`)<br>Opt. `L2` GPU-RAM cache + `27L` Vision | **`8,966 → 8,089 tok/s`**<br>`24K → 256K` (`256K` in `32.16s`) | **`417.9 tok/s`** solo code edit · **`213.9`** tool call<br>**`561.2 tok/s`** 6× Agent · **`675.4`** 6× JSON |
-| **`pico-muse`**<br>(`muse/`) | **Muse-Glimmer-1.5-30B-NVFP4** (30B Dense)<br>W4A16 Attn · W4A4 MLP · **100% BF16 KV** | **`1×1M (1,048,576)`** (`41.10 / 48.57G`)<br>`13.19G` BF16 KV + `8.79G` BF16 prefill cache | **`3,668 → 2,207 tok/s`**<br>`1K → 64K` (warm prefix `>50,000+ tok/s`) | **Bare `16.24` (`96.2%` BW) → DDTree `53–111`**<br>Agent / parallel tool streams **`133–165+ tok/s`** (`AL 12.7`) |
+| **Single-Thor `Qwen4`**<br>`./serve-qwen4.sh`<br>(`1× Thor`) | **Qwen4-35B-A3B-NVFP4** (MoE 3B act)<br>FP8 Dense/KV · BF16 QSA · 27L BF16 ViT | **`4×262K`** (`36.9G`) / **`6×262K`** (`42.6G`)<br>Opt. `L2` GPU-RAM cache + `27L` Vision | **`8,966 → 8,089 tok/s`**<br>`24K → 256K` (`256K` in `32.16s`) | **`417.9 tok/s`** solo code edit · **`213.9`** tool call<br>**`561.2 tok/s`** 6× Agent · **`675.4`** 6× JSON |
+| **Dual-Thor `Qwen4 PP=2`**<br>`./serve-qwen4-pp.sh`<br>(`2× Thor` · `2.5GbE+`) | **Qwen4-35B-A3B-NVFP4** (`L0..20` + `L21..39`)<br>`MSG_ZEROCOPY` + GPU 0-bit lossless wire codec | **`8×262K` (`2.1M` KV pool)**<br>Only `~34.5–35.8G / 48G` per node (`~12G` free) | **`14,485 → 14,518 tok/s`**<br>`64K` `4.39s` · **`128K` in `8.77s`** (`+71%`) | **`167.2 tok/s`** solo `B=1` · **`513.5 tok/s`** 4× batch<br>`4+4` mixed **`pf 6,354 + dec 223 tok/s`** |
+| **Single-Thor `Muse 1.5`**<br>`./serve-muse.sh`<br>(`1× Thor`) | **Muse-Glimmer-1.5-30B-NVFP4** (30B Dense)<br>W4A16 Attn · W4A4 MLP · **100% BF16 KV** | **`1×1M (1,048,576)`** (`41.10 / 48.57G`)<br>`13.19G` BF16 KV + `8.79G` BF16 prefill cache | **`3,668 → 2,207 tok/s`**<br>`1K → 64K` (warm prefix `>50,000+ tok/s`) | **Bare `16.24` (`96.2%` BW) → DDTree `53–111`**<br>Agent / parallel tool streams **`133–165+ tok/s`** (`AL 12.7`) |
+
+---
+
+## Table of Contents
+
+1. [One-Click Copy-Paste Prompts for Coding Agents (Single-Thor / Dual-Thor PP=2 / Muse 1M)](#one-click-copy-paste-prompts-for-your-coding-agent-zero-compile-end-to-end)
+2. [Verified Model, Drafter & Abliteration Download Directory](#verified-model-drafter--abliteration-download-directory-http-200-verified)
+3. [Mode 1: Single-Thor Standalone Deployment (`1× Thor`: Qwen4-35B-A3B or Muse-Glimmer-1.5-30B)](#mode-1-single-thor-standalone-deployment-1-thor)
+4. [Mode 2: Dual-Thor `PP=2` Pipeline-Parallel Complete Deployment Guide (`2× Thor` · Wave-C2 Zero-Copy)](#mode-2-dual-thor-pp2-pipeline-parallel-complete-deployment-guide-2-thor)
+5. [Coding Agent Client Configurations (Claude Code / Codex / Pi / Cursor / Sub2API)](#client-connection-configs-identical-for-single-thor--dual-thor-pp2)
+6. [Benchmarks & Architecture Deep Dives (Dual-Thor Wave-C2 / Single-Thor Qwen4 / Muse 1.5)](#benchmarks--architecture-deep-dives)
 
 ---
 
 ## One-Click Copy-Paste Prompts for Your Coding Agent (Zero-Compile, End-to-End)
 
-Paste either prompt below into **Claude Code / Codex / OpenClaw / Cursor / OpenCode / Pi** on any NVIDIA DRIVE Thor / Jetson Thor — your Agent will read [`DEPLOY_AGENT.md`](DEPLOY_AGENT.md) and execute the entire setup autonomously:
+Paste the prompt matching your hardware setup into **Claude Code / Codex / OpenClaw / Cursor / OpenCode / Pi** — your Agent will read [`DEPLOY_AGENT.md`](DEPLOY_AGENT.md) and execute the entire deployment autonomously:
 
-### Option A: Tell Your Agent to Deploy `Muse-Glimmer-1.5-30B` (`1M` BF16 KV + Zero-LoRA Uncensored Abliteration)
+### Option A: Single-Thor `Qwen4-35B-A3B` (`1× Thor` · `4×`–`6×262K` + Native Vision + Web Console)
 
 ```text
-Follow Track B (Muse-Glimmer-1.5-30B) in https://raw.githubusercontent.com/tu95/pico-thor/main/DEPLOY_AGENT.md strictly to deploy and verify pico-muse on this NVIDIA DRIVE Thor: mask any embedded storage-quota auto-cleaner service first, install the zero-compile Release v0.11.0 user-space CUDA 13.5.1 runtime and prebuilt pico-muse binary, download meta-models/Muse-Glimmer-1.5-30B-NVFP4, meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant, and the single 6.7 MB OpenUncensored abliteration_edit.safetensors file (direct or hf-mirror.com, no proxy), configure 24870 HugePages for the 1×1M (1048576) 100% BF16 KV tier, install and start muse.service, verify /health, OpenAI tool calls, Anthropic /v1/messages, and throughput, and report the client connection configs.
+Follow Track A1 (Single-Thor Qwen4-35B-A3B) in https://raw.githubusercontent.com/tu95/pico-thor/main/DEPLOY_AGENT.md strictly to deploy and verify pico-qwen4 on this NVIDIA DRIVE Thor: mask any embedded storage-quota auto-cleaner service first, install the zero-compile Release v0.12.0 user-space CUDA 13.5.1 runtime and prebuilt pico-qwen4 binary, download RadixArk/Qwen4-35B-A3B-NVFP4 and dari-ai/Qwen4-35B-A3B-DFlash2-Agent (plus OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA if I ask for uncensored mode), configure the 4×262K sweet-spot tier by default (or 6×262K if specified), install and start qwen4.service, verify http://<host>:8000/ Web UI, /v1/messages, and speeds, and report the endpoints.
 ```
 
-### Option B: Tell Your Agent to Deploy `Qwen4-35B-A3B` (`4×`–`8×262K` + Native Vision + Web Console)
+### Option B: Dual-Thor `PP=2` `Qwen4-35B-A3B` (`2× Thor` · `14,518 tok/s` Cold Prefill + `8×262K` Concurrency)
 
 ```text
-Follow Track A (Qwen4-35B-A3B) in https://raw.githubusercontent.com/tu95/pico-thor/main/DEPLOY_AGENT.md strictly to deploy and verify pico-qwen4 on this NVIDIA DRIVE Thor: mask any embedded storage-quota auto-cleaner service first, install the zero-compile Release v0.11.0 user-space CUDA 13.5.1 runtime and prebuilt pico-qwen4 binary, download RadixArk/Qwen4-35B-A3B-NVFP4 and dari-ai/Qwen4-35B-A3B-DFlash2-Agent (plus OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA if I ask for uncensored mode), configure the 4×262K sweet-spot tier by default (or 6×262K / 8×262K if specified), install and start qwen4.service, verify http://<host>:8000/ Web UI, /v1/messages, and speeds, and report the endpoints.
+Follow Track A2 (Dual-Thor PP=2 Qwen4-35B-A3B) in https://raw.githubusercontent.com/tu95/pico-thor/main/DEPLOY_AGENT.md strictly to deploy Wave-C2 zero-copy pipeline-parallel Qwen4 across Node 1 (<NODE1_IP>) and Node 2 (<NODE2_IP>): mask storage auto-cleaners on both nodes, run ./scripts/setup_cuda13_thor.sh (Release v0.12.0) and sudo ./scripts/tune_pp2_network.sh (SO_ZEROCOPY + EEE off) on both nodes, place RadixArk/Qwen4-35B-A3B-NVFP4 on both nodes and dari-ai/Qwen4-35B-A3B-DFlash2-Agent on Node 2, install Stage 1 on Node 1 via ./install_service.sh --qwen4-pp1 (:39655) and Stage 2 on Node 2 via ./install_service.sh --qwen4-pp2 --peer <NODE1_IP> (:8000), verify /health (pp_stage=2), OpenAI + Anthropic endpoints, and measured throughput, and report back.
+```
+
+### Option C: Single-Thor `Muse-Glimmer-1.5-30B` (`1× Thor` · `1M` BF16 KV + Zero-LoRA Abliteration)
+
+```text
+Follow Track B (Single-Thor Muse-Glimmer-1.5-30B) in https://raw.githubusercontent.com/tu95/pico-thor/main/DEPLOY_AGENT.md strictly to deploy and verify pico-muse on this NVIDIA DRIVE Thor: mask any embedded storage-quota auto-cleaner service first, install the zero-compile Release v0.12.0 user-space CUDA 13.5.1 runtime and prebuilt pico-muse binary, download meta-models/Muse-Glimmer-1.5-30B-NVFP4, meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant, and the single 6.7 MB OpenUncensored abliteration_edit.safetensors file (direct or hf-mirror.com, no proxy), configure 24870 HugePages for the 1×1M (1048576) 100% BF16 KV tier, install and start muse.service, verify /health, OpenAI tool calls, Anthropic /v1/messages, and throughput, and report the client connection configs.
 ```
 
 ---
@@ -45,37 +65,67 @@ Follow Track A (Qwen4-35B-A3B) in https://raw.githubusercontent.com/tu95/pico-th
 
 > **Download Rule**: Unset proxy env vars (`unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY` and pass `--noproxy '*'`) before downloading weights; set `export HF_ENDPOINT="https://hf-mirror.com"` if direct Hugging Face routing is throttled.
 
-| Stack | Role | Required? | Size / VRAM | Direct Hugging Face URL | Mirror URL (`hf-mirror.com`) | Flag / Env Var |
+| Stack | Role | Placement (Single / Dual `PP=2`) | Size / VRAM | Direct Hugging Face URL | Mirror URL (`hf-mirror.com`) | Flag / Env Var |
 | :--- | :--- | :---: | :---: | :--- | :--- | :--- |
-| **Muse 1.5** | **30B NVFP4 Target** | **Required** | `~15.8 GB` disk | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | `https://hf-mirror.com/meta-models/Muse-Glimmer-1.5-30B-NVFP4` | `--model` / `PICO_MUSE_MODEL_DIR` |
-| **Muse 1.5** | **5L DFlash-2 Drafter** | **Recommended** (`3.8×–10×` lossless speedup) | `~1.74 GB` disk | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) | `https://hf-mirror.com/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant` | `--dflash2` / `PICO_MUSE_DFLASH2_DIR` |
-| **Muse 1.5** | **52L Zero-LoRA Abliteration Tensor** | **Optional** (`99%→5%` refusals, `MMLU` 0-loss) | **`6.7 MB` single file** / **`2.64 MiB` VRAM** | [`OpenUncensored/.../abliteration_edit.safetensors`](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/resolve/main/abliteration_edit.safetensors)<br>*(Download ONLY this 6.7 MB file, NOT the 60 GB BF16 shards!)* | `https://hf-mirror.com/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/resolve/main/abliteration_edit.safetensors` | `--subspace` / `PICO_MUSE_SUBSPACE` |
-| **Qwen4** | **35B-A3B NVFP4 Target** | **Required** | `~23 GB` disk | [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | `https://hf-mirror.com/RadixArk/Qwen4-35B-A3B-NVFP4` | `--model` / `PICO_MODEL_DIR` |
-| **Qwen4** | **DFlash2-Agent v3 Drafter** | **Recommended** (`+115%` Agent speedup) | `~754 MB` disk | [`dari-ai/Qwen4-35B-A3B-DFlash2-Agent`](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent) | `https://hf-mirror.com/dari-ai/Qwen4-35B-A3B-DFlash2-Agent` | `--dflash2` / `PICO_DFLASH2_DIR` |
-| **Qwen4** | **Rank-2 Uncensored LoRA** | **Optional** (uncensored mode) | `138 MB` disk / **`416 KiB` VRAM** | [`OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA`](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA) | `https://hf-mirror.com/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA` | `--lora` / `PICO_LORA_DIR` |
+| **Qwen4** | **35B-A3B NVFP4 Target** | Single: Required; `PP=2`: **Both Node 1 & Node 2** *(each loads only its stage layers)* | `~23 GB` disk | [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | `https://hf-mirror.com/RadixArk/Qwen4-35B-A3B-NVFP4` | `--model` / `PICO_MODEL_DIR` |
+| **Qwen4** | **DFlash2-Agent v3 Drafter** | Single: Recommended; `PP=2`: **Node 2 only** | `~754 MB` disk | [`dari-ai/Qwen4-35B-A3B-DFlash2-Agent`](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent) | `https://hf-mirror.com/dari-ai/Qwen4-35B-A3B-DFlash2-Agent` | `--dflash2` / `PICO_DFLASH2_DIR` |
+| **Qwen4** | **Rank-2 Uncensored LoRA** | Optional (`PP=2`: **pass on BOTH Node 1 & 2** if used) | `138 MB` / **`416 KiB` VRAM** | [`OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA`](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA) | `https://hf-mirror.com/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA` | `--lora` / `PICO_LORA_DIR` |
+| **Muse 1.5** | **30B NVFP4 Target** | Single: Required | `~15.8 GB` disk | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | `https://hf-mirror.com/meta-models/Muse-Glimmer-1.5-30B-NVFP4` | `--model` / `PICO_MUSE_MODEL_DIR` |
+| **Muse 1.5** | **5L DFlash-2 Drafter** | Single: Recommended (`3.8×–10×` lossless speedup) | `~1.74 GB` disk | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) | `https://hf-mirror.com/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant` | `--dflash2` / `PICO_MUSE_DFLASH2_DIR` |
+| **Muse 1.5** | **52L Zero-LoRA Abliteration Tensor** | Single: Optional (`99%→5%` refusals, `MMLU` 0-loss) | **`6.7 MB` single file** / **`2.64 MiB` VRAM** | [`OpenUncensored/.../abliteration_edit.safetensors`](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/resolve/main/abliteration_edit.safetensors)<br>*(Download ONLY this 6.7 MB file, NOT the 60 GB BF16 shards!)* | `https://hf-mirror.com/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/resolve/main/abliteration_edit.safetensors` | `--subspace` / `PICO_MUSE_SUBSPACE` |
 
 ---
 
-## Manual 3-Step Setup (Both Models)
+## Mode 1: Single-Thor Standalone Deployment (`1× Thor`)
 
-### Step 1: Clone Repository & Install Zero-Compile CUDA 13.5.1 Runtime + Dual Prebuilt Binaries (`v0.11.0`)
+If you are deploying on **1** NVIDIA DRIVE Thor / Jetson Thor, complete setup takes 2 steps:
+
+### Step 1: Mask Embedded Storage Auto-Cleaners & Install Zero-Compile `v0.12.0` Runtime + Binaries
+
+> **Important**: Stock DRIVE OS images often run `*partition*manager*.service`, which automatically deletes unrecognised directories when disk usage crosses ~50%. Mask it before downloading weights (`install_service.sh` also enforces this guard):
 
 ```bash
+for u in $(systemctl list-unit-files --no-legend --no-pager '*partition*manager*.service' 2>/dev/null | awk '{print $1}'); do
+  sudo systemctl stop "$u" && sudo systemctl mask "$u"
+done
+
 git clone https://github.com/tu95/pico-thor.git && cd pico-thor
 
 # Zero OS flash, zero compile: installs ./cuda13/ runtime + BOTH ./build/pico-qwen4 and ./build/pico-muse!
 ./scripts/setup_cuda13_thor.sh
-
-# (Optional: pass --with-toolkit && make -j1 only if modifying C++/CUDA source code locally)
+# (Optional: pass --with-toolkit && make -j$(nproc) only if modifying C++/CUDA source code locally)
 ```
 
-### Step 2 (Track A): Launch `Muse-Glimmer-1.5-30B` (`1M` 100% BF16 KV + Zero-LoRA Orthogonal Abliteration)
+### Step 2A: Launch Single-Thor `Qwen4-35B-A3B` (`4×`–`6×262K` + Native Vision + Web Console)
 
 ```bash
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
 # Optional mirror: export HF_ENDPOINT="https://hf-mirror.com"
 
-# 1. Download official Meta QAD NVFP4 target + 5L DFlash-2 assistant + 6.7 MB OpenUncensored abliteration tensor
+mkdir -p models
+huggingface-cli download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir models/Qwen4-35B-A3B-NVFP4
+huggingface-cli download dari-ai/Qwen4-35B-A3B-DFlash2-Agent --local-dir models/Qwen4-35B-A3B-DFlash2-Agent
+# Optional uncensored LoRA:
+huggingface-cli download OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA --local-dir models/Qwen4-35B-A3B-Uncensored-LoRA
+
+# 1) Verify 79 lossless sm_110a kernels
+./build/pico-qwen4 --test-kernels
+
+# 2) Install & start persistent qwen4.service (4×262K sweet spot; omit PICO_LORA_DIR for stock alignment; use PICO_MAX_SLOTS=6 PICO_HUGEPAGES=24576 for 6×262K)
+PICO_MODEL_DIR="$PWD/models/Qwen4-35B-A3B-NVFP4" \
+PICO_DFLASH2_DIR="$PWD/models/Qwen4-35B-A3B-DFlash2-Agent" \
+PICO_LORA_DIR="$PWD/models/Qwen4-35B-A3B-Uncensored-LoRA" \
+PICO_MAX_SLOTS=4 PICO_MAX_CONTEXT=262144 PICO_HUGEPAGES=21760 \
+./install_service.sh --qwen4
+
+# (Or run in foreground: sudo PICO_HUGEPAGES=21760 ./ensure_hugepages.sh && PICO_DFLASH2_DIR="$PWD/models/Qwen4-35B-A3B-DFlash2-Agent" ./serve-qwen4.sh)
+```
+
+### Step 2B: Launch Single-Thor `Muse-Glimmer-1.5-30B` (`1M` 100% BF16 KV + Zero-LoRA Abliteration)
+
+```bash
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+
 mkdir -p models/muse-glimmer-1.5
 huggingface-cli download meta-models/Muse-Glimmer-1.5-30B-NVFP4 \
   --local-dir models/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-NVFP4
@@ -85,54 +135,172 @@ curl --noproxy '*' -fSL \
   "${HF_ENDPOINT:-https://huggingface.co}/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/resolve/main/abliteration_edit.safetensors" \
   -o models/muse-glimmer-1.5/abliteration_edit.safetensors
 
-# 2. Configure 1M-context HugePages (24870 pages = 48.57 GiB) & install/start muse.service (auto-stops qwen4.service if active)
 PICO_MUSE_ROOT="$PWD/models/muse-glimmer-1.5" \
 PICO_EFFORT=low PICO_MAX_CONTEXT=1048576 PICO_HUGEPAGES=24870 \
 ./install_service.sh --muse
-# (Or run in foreground: sudo PICO_HUGEPAGES=24870 ./ensure_hugepages.sh && ./serve-muse.sh)
-```
-
-### Step 2 (Track B): Launch `Qwen4-35B-A3B` (`4×`–`8×262K` + Native Vision + Web Console)
-
-```bash
-unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
-
-# 1. Download NVFP4 target + DFlash2-Agent drafter + optional OpenUncensored rank-2 LoRA
-mkdir -p models
-huggingface-cli download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir models/Qwen4-35B-A3B-NVFP4
-huggingface-cli download dari-ai/Qwen4-35B-A3B-DFlash2-Agent --local-dir models/Qwen4-35B-A3B-DFlash2-Agent
-huggingface-cli download OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA --local-dir models/Qwen4-35B-A3B-Uncensored-LoRA
-
-# 2. Self-test lossless sm_110a kernels & install/start qwen4.service (omit PICO_LORA_DIR if stock alignment is preferred)
-./build/pico-qwen4 --test-kernels
-PICO_MODEL_DIR="$PWD/models/Qwen4-35B-A3B-NVFP4" \
-PICO_DFLASH2_DIR="$PWD/models/Qwen4-35B-A3B-DFlash2-Agent" \
-PICO_LORA_DIR="$PWD/models/Qwen4-35B-A3B-Uncensored-LoRA" \
-PICO_MAX_SLOTS=4 PICO_MAX_CONTEXT=262144 PICO_HUGEPAGES=21760 \
-./install_service.sh --qwen4
 ```
 
 ---
 
-## Step 3: Ready-to-Use Coding Agent Client Configs (`Muse-Glimmer-1.5` & `Qwen4`)
+## Mode 2: Dual-Thor `PP=2` Pipeline-Parallel Complete Deployment Guide (`2× Thor`)
 
-Both `pico-muse` (`muse-glimmer-1.5-30b`, `1048576` ctx) and `pico-qwen4` (`qwen4-35b-a3b`, `262144` ctx) natively expose **OpenAI `/v1/chat/completions`** AND **Anthropic Claude Code `/v1/messages` + `/v1/messages/count_tokens`** directly on `:8000`:
+When you have **2** NVIDIA DRIVE Thor / Jetson Thor boards, the **exact same `build/pico-qwen4` binary** natively runs **Wave-C2 Zero-Copy `PP=2` Pipeline Parallelism**, splitting the 40-layer `Qwen4-35B-A3B` model symmetrically across two nodes to double compute throughput and expand KV capacity to **`8 × 262,144` (`2.1M` tokens)** with generous VRAM headroom on both machines:
+
+### 1. Dual-Thor `PP=2` Topology & Stage Responsibilities
+
+```text
+                      2.5GbE / 5GbE / 10GbE Direct Cable or Switch
+ ┌───────────────────────────────────────┐        ┌───────────────────────────────────────────────────┐
+ │  Node 1 — Stage 1 Worker (--stage 1)  │        │  Node 2 — Stage 2 Head (--stage 2 --peer Node1)   │
+ │  systemd: qwen4-pp1.service           │        │  systemd: qwen4.service                           │
+ │  Internal pipeline port: TCP :39655   │        │  Public API & Web Console: HTTP/SSE :8000         │
+ ├───────────────────────────────────────┤        ├───────────────────────────────────────────────────┤
+ │ • Embedding + Layers 0..20 (21L)      │ =====> │ • Layers 21..39 (19L) + Final Norm + LM Head      │
+ │ • Per-Layer Embeddings (PLE cache)    │  Wave  │ • Native BF16 27L ViT Multimodal Vision Encoder   │
+ │ • First 5 QSA KV layers (8 × 262,144) │   C2   │ • Last 5 QSA KV layers (8 × 262,144)              │
+ │ • Skips DFlash2 & ViT weights         │ <===== │ • DFlash2-Agent DDTree Drafter + Sampler + Web UI │
+ │ • VRAM used ~34.5 / 48 GiB (13G free) │        │ • VRAM used ~35.8 / 48 GiB (12G free)             │
+ └───────────────────────────────────────┘        └───────────────────────────────────────────────────┘
+            ▲ Unified-Memory SO_ZEROCOPY / MSG_ZEROCOPY (zc=1) + GPU Async 0-bit Lossless Wire Codec (-24.6% bytes, 0.0ms CPU)
+```
+
+### 2. Hardware, Network & Weight Prerequisites
+
+1. **Inter-Node Network (`2.5GbE / 5GbE / 10GbE` Recommended)**:
+   - Connect Node 1 (`<NODE1_IP>`, e.g. `10.0.0.1`) and Node 2 (`<NODE2_IP>`, e.g. `10.0.0.2`) via a **direct Ethernet cable** or a **2.5G / 10G switch** (onboard Ethernet or plug-and-play Realtek `r8152` USB 3.2 `2.5GbE / 5GbE` adapters both work great; `1GbE` works functionally, while `2.5GbE+` unlocks the full **`14,518 tok/s`** cold prefill ceiling — verify link speed `>= 2500Mb/s` via `ethtool <iface> | grep Speed`).
+   - **Port direction**: Node 2 initiates outbound TCP connections to Node 1 on `:39655`; external API clients and browsers connect **only to Node 2 on `:8000`**.
+2. **Weights Placement**:
+   - **Node 1 (`Stage 1 Worker`)**: Needs only `models/Qwen4-35B-A3B-NVFP4` (automatically loads only `L0..20 + PLE` into VRAM).
+   - **Node 2 (`Stage 2 Head`)**: Needs `models/Qwen4-35B-A3B-NVFP4` **AND** `models/Qwen4-35B-A3B-DFlash2-Agent` (automatically loads only `L21..39 + lm_head + ViT + DFlash2` into VRAM).
+   - **Optional LoRA**: If using `--lora` (`PICO_LORA_DIR`), mount the same LoRA directory on **both** Node 1 and Node 2.
+
+### 3. Step-by-Step Dual-Thor `PP=2` Commands (`systemd` or Foreground CLI)
+
+#### Step 1 (Run on BOTH Node 1 and Node 2): Install Runtime & Apply `SO_ZEROCOPY` + EEE-Off NIC Tuning
+
+```bash
+# 1. Mask embedded storage-quota auto-cleaners
+for u in $(systemctl list-unit-files --no-legend --no-pager '*partition*manager*.service' 2>/dev/null | awk '{print $1}'); do
+  sudo systemctl stop "$u" && sudo systemctl mask "$u"
+done
+
+# 2. Clone repo & install zero-compile CUDA 13.5.1 runtime + prebuilt build/pico-qwen4 (v0.12.0)
+git clone https://github.com/tu95/pico-thor.git && cd pico-thor
+./scripts/setup_cuda13_thor.sh
+
+# 3. Configure Linux SO_ZEROCOPY (net.core.optmem_max=4194304) & disable NIC Energy-Efficient Ethernet (EEE) stalls
+sudo ./scripts/tune_pp2_network.sh
+
+# 4. Run 79-kernel sm_110a self-test
+./build/pico-qwen4 --test-kernels
+```
+
+*(Ensure `models/Qwen4-35B-A3B-NVFP4` is downloaded on **both** nodes — or download once on Node 2 and copy over LAN via `rsync -avP models/Qwen4-35B-A3B-NVFP4/ <user>@<NODE1_IP>:$PWD/models/Qwen4-35B-A3B-NVFP4/` — and `models/Qwen4-35B-A3B-DFlash2-Agent` is present on **Node 2**.)*
+
+#### Step 2 (Run on Node 1): Start `Stage 1 Worker` (`qwen4-pp1.service` · TCP `:39655`)
+
+**Option A — Persistent `systemd` service (Recommended; auto-applies `24576` HugePages + `tune_pp2_network.sh` on boot):**
+```bash
+PICO_MODEL_DIR="$PWD/models/Qwen4-35B-A3B-NVFP4" \
+PICO_MAX_SLOTS=8 \
+PICO_MAX_CONTEXT=262144 \
+PICO_HUGEPAGES=24576 \
+PICO_PP_PORT=39655 \
+./install_service.sh --qwen4-pp1
+# (Optional whitelist: add PICO_PP_ALLOW_PEER="<NODE2_IP>" to restrict :39655 strictly to Node 2)
+```
+
+**Option B — Foreground CLI:**
+```bash
+sudo ./scripts/tune_pp2_network.sh
+sudo PICO_HUGEPAGES=24576 ./ensure_hugepages.sh
+./serve-qwen4-pp.sh --stage 1 --model "$PWD/models/Qwen4-35B-A3B-NVFP4" --pp-port 39655
+```
+
+Wait until logs show `[pico-qwen4-pp2] GPU 0-bit lossless wire codec self-test PASSED (memcmp==0)` and `[pico-qwen4-pp2] Stage 1 listening on 0.0.0.0:39655`.
+
+#### Step 3 (Run on Node 2): Start `Stage 2 Head` (`qwen4.service` · HTTP/SSE & Web UI `:8000`)
+
+Replace `<NODE1_IP>` below with Node 1's actual LAN IP:
+
+**Option A — Persistent `systemd` service (Recommended):**
+```bash
+PICO_MODEL_DIR="$PWD/models/Qwen4-35B-A3B-NVFP4" \
+PICO_DFLASH2_DIR="$PWD/models/Qwen4-35B-A3B-DFlash2-Agent" \
+PICO_MAX_SLOTS=8 \
+PICO_MAX_CONTEXT=262144 \
+PICO_HUGEPAGES=24576 \
+PICO_PORT=8000 \
+./install_service.sh --qwen4-pp2 --peer <NODE1_IP>:39655
+```
+
+**Option B — Foreground CLI:**
+```bash
+sudo ./scripts/tune_pp2_network.sh --peer <NODE1_IP>
+sudo PICO_HUGEPAGES=24576 ./ensure_hugepages.sh
+./serve-qwen4-pp.sh \
+  --stage 2 \
+  --peer <NODE1_IP>:39655 \
+  --model "$PWD/models/Qwen4-35B-A3B-NVFP4" \
+  --dflash2 "$PWD/models/Qwen4-35B-A3B-DFlash2-Agent" \
+  --port 8000
+```
+
+#### Step 4: Verify Dual-Thor `PP=2` Health & Throughput
+
+```bash
+# 1. Confirm health returns "status":"ok", "pp_stage":2, "version":"0.12.0-cpp"
+curl --noproxy '*' -s http://<NODE2_IP>:8000/health | python3 -m json.tool
+
+# 2. Inspect full topology metadata ("pp_stage":2, "pp_split":21, "max_slots":8, "max_context":262144)
+curl --noproxy '*' -s http://<NODE2_IP>:8000/get_server_info | python3 -m json.tool
+
+# 3. Run standardized streaming benchmark (or open http://<NODE2_IP>:8000/ in your browser and press 'B'!)
+python3 scripts/thor_bench.py http://<NODE2_IP>:8000/v1 qwen4-35b-a3b --no-thinking
+```
+
+### 4. Dual-Thor `PP=2` CLI & Environment Parameter Reference
+
+| CLI Flag | Environment Variable | Default | Node | Description |
+| :--- | :--- | :---: | :---: | :--- |
+| `--pp-stage` | `PICO_PP_STAGE` | `0` | All | `0` = Single-Thor standalone (default); `1` = Stage 1 Worker; `2` = Stage 2 Head (`:8000`) |
+| `--pp-peer` | `PICO_PP_PEER` | *(Req.)* | Node 2 | Stage 1 hostname or IPv4 `HOST[:PORT]` (e.g. `10.0.0.1` or `10.0.0.1:39655`) |
+| `--pp-bind` | `PICO_PP_BIND` | `0.0.0.0` | Node 1 | Stage 1 TCP bind address |
+| `--pp-port` | `PICO_PP_PORT` | `39655` | Node 1 & 2 | Stage 1 internal pipeline TCP port |
+| `--pp-allow-peer` | `PICO_PP_ALLOW_PEER` | *(Any)* | Node 1 | Optional IPv4 whitelist restricting which peer IP can connect to Stage 1 |
+| `--pp-split` | `PICO_PP_SPLIT` | `21` | Node 1 & 2 | Split layer `20..23` (must match on both nodes; `21` gives symmetric `5+5` QSA KV balance) |
+| `--pp-chunk` | `PICO_PP_CHUNK` | `3072` | Node 2 | Cold prefill micro-batch chunk size (`3072` = `4×768` full HC4 tiles) |
+| `--pp-depth` | `PICO_PP_DEPTH` | `8` | Node 2 | Rolling async prefill pipeline window depth (`2..12`) |
+| `--pp-mixed-chunk` | `PICO_PP_MIXED_CHUNK` | `1024` | Node 2 | Mixed prefill+decode chunk size for low-jitter concurrent decoding |
+| `--pp-wire-mode` | `PICO_PP_WIRE_MODE` | `gpu` | Node 1 & 2 | Inter-node activation codec: `gpu` (default, async 0-bit lossless + `MSG_ZEROCOPY`), `raw`, or `cpu` |
+
+### 5. Operational Notes & Switching Back to Single-Thor
+
+- **Automatic Reconnect**: If Node 1 restarts or the cable briefly flaps, Stage 2 transparently reconnects and resynchronizes prefix-cache state without requiring manual ordered restarts.
+- **Troubleshooting Link Speed**: If cold prefill plateaus below `10,000 tok/s`, check `ethtool <iface> | grep Speed` on both nodes to verify the cable/switch negotiated `2500Mb/s` (or `5000/10000Mb/s`) rather than `100Mb/s` or `1000Mb/s`, and verify `cat /proc/sys/net/core/optmem_max` is `4194304` (`zc=1` in Stage 1 logs).
+- **One-Command Switch Back to Single-Thor**: Run `./install_service.sh --qwen4` on Node 2 to revert `qwen4.service` to Single-Thor mode, and `sudo systemctl disable --now qwen4-pp1.service` on Node 1.
+
+---
+
+## Client Connection Configs (Identical for Single-Thor & Dual-Thor `PP=2`)
+
+Point clients to `http://<THOR_IP>:8000` (use **Node 2's IP** when running Dual-Thor `PP=2`). Both `pico-qwen4` (`qwen4-35b-a3b`, `262144` ctx) and `pico-muse` (`muse-glimmer-1.5-30b`, `1048576` ctx) natively serve **OpenAI `/v1/chat/completions`** AND **Anthropic Claude Code `/v1/messages` + `/v1/messages/count_tokens`**:
 
 ### 1. Claude Code (Direct Native `/v1/messages` — Zero Proxy Required!)
 ```bash
-# Direct to Muse-Glimmer-1.5-30B (1M context):
+# Direct to Qwen4-35B-A3B (Single-Thor or Dual-Thor PP=2 Node 2, 262K + Vision):
 export ANTHROPIC_BASE_URL="http://<THOR_IP>:8000"
 export ANTHROPIC_AUTH_TOKEN="pico-thor"
-export ANTHROPIC_MODEL="muse-glimmer-1.5-30b"
-export ANTHROPIC_SMALL_FAST_MODEL="muse-glimmer-1.5-30b"
+export ANTHROPIC_MODEL="qwen4-35b-a3b"
+export ANTHROPIC_SMALL_FAST_MODEL="qwen4-35b-a3b"
 claude
 
-# Or direct to Qwen4-35B-A3B (262K + Vision): set ANTHROPIC_MODEL="qwen4-35b-a3b"
+# Or direct to Muse-Glimmer-1.5-30B (1M BF16 context): set ANTHROPIC_MODEL="muse-glimmer-1.5-30b"
 ```
 
 ### 2. OpenAI Codex CLI (`~/.codex/config.toml`)
 ```toml
-model = "muse-glimmer-1.5-30b" # or "qwen4-35b-a3b"
+model = "qwen4-35b-a3b" # or "muse-glimmer-1.5-30b"
 model_provider = "pico-thor"
 model_reasoning_effort = "low" # "low" | "medium" | "high" | "xhigh"
 
@@ -153,19 +321,19 @@ wire_api = "chat"
       "api": "openai-completions",
       "models": [
         {
+          "id": "qwen4-35b-a3b",
+          "name": "Qwen4 35B A3B (Thor Single / Dual-Thor PP=2 262K + Vision)",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "contextWindow": 262144,
+          "maxTokens": 32768
+        },
+        {
           "id": "muse-glimmer-1.5-30b",
           "name": "Muse Glimmer 1.5 30B (Thor 1M BF16)",
           "reasoning": true,
           "input": ["text"],
           "contextWindow": 1048576,
-          "maxTokens": 32768
-        },
-        {
-          "id": "qwen4-35b-a3b",
-          "name": "Qwen4 35B A3B (Thor 262K + Vision)",
-          "reasoning": true,
-          "input": ["text", "image"],
-          "contextWindow": 262144,
           "maxTokens": 32768
         }
       ]
@@ -175,47 +343,34 @@ wire_api = "chat"
 ```
 
 ### 4. Cursor / Cline / Roo Code / OpenCode & Per-Request Abliteration API
-- **Cursor / Cline / Roo Code**: Select `OpenAI Compatible`, Base URL `http://<THOR_IP>:8000/v1`, Model ID `muse-glimmer-1.5-30b` (or `qwen4-35b-a3b`).
+- **Cursor / Cline / Roo Code**: Select `OpenAI Compatible`, Base URL `http://<THOR_IP>:8000/v1`, Model ID `qwen4-35b-a3b` (or `muse-glimmer-1.5-30b`).
 - **Dynamic Per-Request Abliteration (`pico-muse`, Zero CUDA Graph Recapture)**: Pass `"ablate": false` on any single JSON request to revert to 100% stock Meta weights, or `"ablate": true` / `"ablate_alpha": 1.0` for `OpenUncensored` 52L pre-postnorm abliteration.
 
 ---
 
-## Engine 2: `Muse-Glimmer-1.5-30B-NVFP4` Architecture & Thor `sm_110a` Benchmarks
+## Benchmarks & Architecture Deep Dives
 
-`pico-muse` (`muse/`) is a custom `sm_110a` PTX engine purpose-built for Meta's 30B Dense `Muse-Glimmer-1.5-30B-NVFP4` (`52L`, `hidden=5120`, `inter=17408`, GQA `32Q/2KV × head_dim=256`, `39` SWA-2048 + `13` Full GQA layers, `o200k` 201K vocab) + `5L DFlash-2` assistant, compiled with **`0 bytes spill stores/loads` across every kernel**:
+### 1. Dual-Thor `PP=2` Wave-C2 Zero-Copy Pipeline Parallelism (`2× Thor` · `2.5GbE` · `8×262K` · 100% 0-Bit Lossless)
 
-1. **`1M (1,048,576)` 100% Lossless BF16 KV Pool + `8.79 GiB` Memoized BF16 Prefill Cache**: Fits a true **`1M`-token 100% BF16 KV pool in `13.19 GiB`** alongside an `8.79 GiB` memoized BF16 prefill weight cache (`41.10 / 48.57 GiB` used, `7.5 GiB` free). `Wave-5b` `o_proj` hits **`109.05 TFLOPS` (`99.44%` of silicon BF16 peak)** and `mlp_down` hits **`381.8 TFLOPS` (`87.0%` of NVFP4 peak)** (`+60% ~ +82.5%` cold prefill speedup).
-2. **`0-Bit Pairwise-DDTree + Online Suffix Automaton (SAM)` + Dynamic `B=16/32/48` CUDA Graphs**: `11 µs` GPU transition matrix (`df_pw=10.99ms`, `tree16=64.85ms`, **100% bit-exact** greedy parity vs `M=1`). Live `158K`-context multi-turn coding-agent sessions achieve **`91.8%` KV cache hit rate** and **`132–165+ tok/s`** tool-call decode.
-3. **LoRA-Free Zero-Weight-Edit `OpenUncensored` 52L Pre-PostNorm Orthogonal Abliteration**: Fuses `abliteration_edit.safetensors` (`rmean28_s1.0`, `2.64 MiB` VRAM, `99/100 → 5/100` refusals, `MMLU 87.7% → 87.7%`, `KL=0.017`) inline in registers before `post_attention_layernorm` & `post_feedforward_layernorm`.
+Wave-C2 introduces two zero-loss innovations tailored for Thor's unified LPDDR5X architecture:
+1. **GPU-Fused Bijective 0-Bit Lossless Wire Codec (`src/pp_wire.hpp`)**: Runs asynchronously on dedicated `stream_tx_dma` / `stream_rx_dma` (`< 0.35 ms`), applying a bijective 1-bit rotate (`lo8` mantissa+sign / `hi8` IEEE exponent) + cross-stream 4-bit exponent delta coding (`[-7..+7]` nibbles with `0x8` raw escape) over `[T, 4, 2048]` BF16 hyper-connection activations. Eliminates all CPU OpenMP packing threads (**`0.0 ms` CPU time, zero CPU LPDDR5X bandwidth contention**), shrinks `T=3072` wire payloads from `41.9 MB` to **`31.6 MB` (`-24.6%`)**, and self-verifies `memcmp == 0` across all `65,536` BF16 bit patterns at startup.
+2. **Unified-Memory `SO_ZEROCOPY / MSG_ZEROCOPY` (`zc=1`) + Memoized BF16 Prefill Expansion**: `cudaHostAllocMapped` ring buffers transmit directly via NIC SG-DMA with `MSG_ERRQUEUE` completion reaping, while half-model VRAM headroom caches expanded BF16 `HC4 / QSA / Shared-MoE` projections alongside a 16-bank shared-memory expert histogram (`k_pp_hist`), reaching **`97.3%` of the 14-SM `PP=2` physical ceiling (`~14,890 tok/s`)**:
 
-### 1. `Muse-Glimmer-1.5-30B-NVFP4` Cold Prefill (`1K → 64K`, `7/7` Needles `HIT`)
-
-| Context Scale | Prompt Tokens | Wave-4 Baseline | **Wave-5b Cold Prefill** | **w/ 52L Abliteration** | Speedup | Post-Prefill Decode | Needle |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **`1K`** | `1,021 tok` | `2,010 tok/s` | **`3,668 tok/s`** (`278.4 ms`) | **`3,626 tok/s`** | **`+82.5%`** | **`165.19 tok/s`** | HIT |
-| **`2K`** | `1,922 tok` | — | **`3,281 tok/s`** (`585.8 ms`) | **`3,215 tok/s`** | — | **`131.11 tok/s`** | HIT |
-| **`4K`** | `3,642 tok` | `2,014 tok/s` | **`3,224 tok/s`** (`1,129.6 ms`) | **`3,195 tok/s`** | **`+60.1%`** | **`88.85 tok/s`** | HIT |
-| **`8K`** | `7,082 tok` | — | **`3,267 tok/s`** (`2,168.0 ms`) | **`3,241 tok/s`** | — | **`96.66 tok/s`** | HIT |
-| **`16K`** | `13,982 tok` | `1,858 tok/s` | **`3,060 tok/s`** (`4,569.6 ms`) | **`3,033 tok/s`** | **`+64.7%`** | **`83.88 tok/s`** | HIT |
-| **`32K`** | `27,782 tok` | `1,615 tok/s` | **`2,730 tok/s`** (`10,176.4 ms`) | **`2,712 tok/s`** | **`+69.0%`** | **`79.71 tok/s`** | HIT |
-| **`64K`** | `55,382 tok` | `1,847 tok/s` | **`2,207 tok/s`** (`25,090.2 ms`) | **`2,195 tok/s`** | **`+19.5%`** (`-4.9s`) | **`~58–77 tok/s`** (`@103K`) | HIT |
-
-### 2. `Muse-Glimmer-1.5-30B-NVFP4` Decode & Agent Tool Streams (`100% BIT-EXACT` Greedy Parity)
-
-| Workload (30B Dense · 14-SM Thor-U) | Bare `M=1` Decode | Linear `DFlash-2` | **`Pairwise-DDTree + SAM`** | Mean `AL` | Speedup vs `M=1` | Parity |
-| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
-| **Bare Bandwidth Floor / C++ Dijkstra** | `16.24 tok/s` (`96.2%` BW) | `54.7 tok/s` | **`62.45 tok/s`** | `4.98` | **`3.86×`** | **100% BIT-EXACT** |
-| **Code Generation (Greedy `T=0` / `T=1.0`)** | `16.24 tok/s` | `42.5` / `50.0 tok/s` | **`53.33`** / **`63.30 tok/s`** | `4.39` / `5.33` | **`3.28×` / `3.90×`** | **100% BIT-EXACT** |
-| **Technical Prose Analysis (Greedy `T=0`)** | `16.24 tok/s` | `32.0 tok/s` | **`38.17 tok/s`** | `3.12` | **`2.35×`** | **100% BIT-EXACT** |
-| **Structured JSON Schema (Greedy `T=0`)** | `16.24 tok/s` | `91.2 tok/s` | **`111.45 tok/s`** | `9.38` | **`6.86×`** | **100% BIT-EXACT** |
-| **Deep Reasoning (`reasoning_effort="high"`)** | `16.24 tok/s` | `65.8 tok/s` | **`79.63 tok/s`** | `6.64` | **`4.90×`** | **100% BIT-EXACT** |
-| **Agent Parallel Tool Streams (Claude / Codex / Pi)** | `16.24 tok/s` | — | **`135.6 – 162.4 tok/s`** | **`11.0 – 12.7`** | **`8.3× – 10.0×`** | **HTTP 200 E2E** |
+| Benchmark (`Qwen4-35B-A3B-NVFP4` · `100% BIT-EXACT` Parity) | Single-Thor (`6×262K`) | Initial `PP=2` (CPU Wire) | **Dual-Thor `PP=2` Wave-C2 (`v0.12.0`)** | Gain |
+| :--- | ---: | ---: | ---: | :--- |
+| **`64K` Cold Prefill (`cached=0`)** | `~8,650 tok/s` (`7.57 s`) | `13,892.0 tok/s` (`4.58 s`) | **`14,484.7 tok/s` (`4.39 s`)** | **`+67.5%`** vs Single / `-187.6 ms` |
+| **`128K` Cold Prefill (`cached=0`)** | `~8,500 tok/s` (`15.42 s`) | `13,991.0 tok/s` (`9.10 s`) | **`14,518.2 tok/s` (`8.77 s`)** | **`+70.8%`** vs Single / `-330.5 ms` |
+| **Per-Chunk (`T=3072`) CPU Pack Time / Wire Size** | — | `8.8 ms` CPU / `32.4 MB` | **`0.0 ms` CPU** / **`31.6 MB`** (`293.7 MB/s`) | **Zero CPU contention (`zc=1`)** |
+| **Solo `B=1` Decode (`DFlash2-Agent` DDTree)** | `156.6 tok/s` | `140.7 tok/s` | **`167.2 tok/s`** | **`+18.8%`** vs initial `PP=2` |
+| **4-Way Concurrent Decode Aggregate** | `397.4 tok/s` | `468.0 tok/s` | **`513.5 tok/s`** (`p95=44.0 ms`) | **`+29.2%`** vs Single-Thor |
+| **`4 Prefill + 4 Decode` Mixed Workload** | — | — | **Prefill `6,353.8` + Decode `223.2 tok/s`** | Smooth interleaved pacing |
+| **Live `127.5K` Multi-Turn Session (Warm Prefix)** | — | — | **TTFT `0.16–0.21 s` · Decode `127.5 tok/s`** | **`8 × 262,144` resident** |
 
 ---
 
-## Engine 1: `Qwen4-35B-A3B-NVFP4` Built-in GPU Console & Thor Benchmarks
+### 2. Single-Thor `Qwen4-35B-A3B-NVFP4` Built-in GPU Console & Standalone Benchmarks
 
-When running `pico-qwen4`, open `http://<thor-ip>:8000/` directly in your browser (served on the same port as the API, zero extra processes, EN/ZH switcher, full responsive layout):
+Open `http://<thor-ip>:8000/` in your browser (served directly by `pico-qwen4` in both Single-Thor and Dual-Thor Stage 2 modes):
 
 ![pico-thor Web Dashboard](assets/ui-dashboard-en.png)
 
@@ -232,63 +387,64 @@ When running `pico-qwen4`, open `http://<thor-ip>:8000/` directly in your browse
   </tr>
 </table>
 
-### 1. `Qwen4-35B-A3B` Zero-Loss Drafter Stack (`DFlash2-Agent` + P1–P3)
-
-| Warmed Thor `6×262K` Workload | Legacy `RadixArk` | **`DFlash2-Agent` + P1–P3** | Gain |
+| Single-Thor `6×262K` Workload | Legacy `RadixArk` | **`DFlash2-Agent` + P1–P3** | Gain |
 | --- | ---: | ---: | ---: |
 | **Solo Agent Turn / Tool Call (wall)** | `72.8` / `95.2 tok/s` | **`156.6`** / **`213.9 tok/s`** | **`+115.1%`** / **`+124.7%`** |
 | **Solo Code Edit (dec / wall)** | `287.3` / `226.0 tok/s` | **`417.9`** / **`329.3 tok/s`** | **`+45.5%`** |
 | **Solo Prose / ZH / ZH-Think / JSON** | `108.8` / `139.9` / `101.0` / `200.1` | **`153.6`** / **`158.8`** / **`149.3`** / **`231.8 tok/s`** | **`+13.5% ~ +47.8%`** |
-| **Solo Stochastic `T=1.0` (Agent / Edit / Prose)** | `96.6` / `165.3` / `101.2` | **`111.4`** / **`214.6`** / **`107.9 tok/s`** | **`+6.6% ~ +29.8%`** |
 | **6× Batch (Agent wall / Code / Prose / JSON)** | `271.3` / `317.2` / `334.2` / `636.5` | **`561.2`** / **`360.4`** / **`359.3`** / **`675.4 tok/s`** | **`+6.1% ~ +106.9%`** |
-
-### 2. `Qwen4-35B-A3B` High Concurrency, Multimodal Vision & `24K → 256K` Cold Prefill
+| **Single-Thor Cold Prefill `24K / 34K / 136K / 205K / 256K` (10/10 Needles)** | — | **`8,966 / 8,865 / 8,488 / 8,297 / 8,089 tok/s`** | `256K` TTFT **`32.16 s`** |
 
 ![pico-thor benchmark overview](assets/benchmarks-en.png)
 
-| Workload (`6×262K` + FP8 DFlash2 + DDTree + 27L BF16 ViT) | No-Think (`t=0`) | Thinking (`t=0`) | Production (`temp=1.0`) |
-| --- | ---: | ---: | ---: |
-| **Solo Code / Prose / JSON** | **`175.8`** / **`92.6`** / **`199.4`** `tok/s` | **`158.8`** / **`104.2`** / **`237.1`** `tok/s` | **`160.6`** / **`90.6`** / **`229.3`** `tok/s` |
-| **2× / 4× / 6× Concurrent Code Aggregate** | **`242.7`** / **`336.7`** / **`414.7`** `tok/s` | — / **`252.9`** / **`315.7`** `tok/s` | 4× **`253.7`** / 6× **`313.0`** `tok/s` |
-| **4 / 6 Multi-Turn Pi Agents** (`26K` ctx + 6 tools, `99.76%` hit) | **`397.4`** (`97.7`/slot) / **`489.5`** (`81.3`/slot) | TTFT **`0.15s / 0.17s`** | 6× `T=1.0` **`429.6`** · `100%` tools |
-| **`2 × 146K` Concurrent Decode (Code / Essay)** | **`203.3 agg`** (`87.8 + 115.5`) / **`106.1 agg`** | Cold load **`8,505 tok/s` (`17.2s`)** | Over 200+ tok/s at 2×146K |
-| **Native Vision (`banner.png` / `benchmarks.png`)** | TTFT **`2.69s`** / **`12.66s`** | Decode **`200.9`** / **`153.5 tok/s`** | BF16 27L ViT (`852 MiB`) |
-| **Cold Prefill `24K / 34K / 136K / 205K / 256K` (10/10 Needles)** | **`8,966 / 8,865 / 8,488 / 8,297 / 8,089 tok/s`** | `256K` TTFT **`32.16 s`** | `256K` Decode **`109.3 tok/s`** |
+---
+
+### 3. Single-Thor `Muse-Glimmer-1.5-30B-NVFP4` (`1M` 100% BF16 KV & Zero-LoRA Abliteration)
+
+`pico-muse` (`muse/`) fits a true **`1M (1,048,576)` 100% BF16 KV pool in `13.19 GiB`** alongside an `8.79 GiB` memoized BF16 prefill cache (`o_proj` hits **`109.05 TFLOPS` = `99.44%` of silicon BF16 peak**), `0-Bit Pairwise-DDTree + SAM`, and inline `OpenUncensored` `abliteration_edit.safetensors` (`2.64 MiB` VRAM, `99%→5%` refusals, `MMLU 87.7%` 0-loss).
+
+| Workload (30B Dense · 14-SM Thor · `100% BIT-EXACT`) | Baseline / Bare `M=1` | **`pico-muse` Measured** | Highlights |
+| :--- | ---: | ---: | :--- |
+| **Cold Prefill `1K / 4K / 16K / 32K / 64K`** | `2,010 → 1,847 tok/s` | **`3,668 / 3,224 / 3,060 / 2,730 / 2,207 tok/s`** | **`+60% ~ +82.5%`**, `7/7` Needles HIT |
+| **Code Gen / C++ Dijkstra / Prose (`DDTree + SAM`)** | `16.24 tok/s` (`96.2%` BW) | **`53.33 – 63.30`** / **`62.45`** / **`38.17 tok/s`** | **`2.35× – 3.90×`** lossless speedup |
+| **Structured JSON Schema / Deep Reasoning `high`** | `16.24 tok/s` | **`111.45 tok/s`** (`AL 9.38`) / **`79.63 tok/s`** (`AL 6.64`) | **`4.90× – 6.86×`** lossless speedup |
+| **Agent Parallel Tool Streams (Claude / Codex / Pi)** | `16.24 tok/s` | **`135.6 – 165.2 tok/s`** (`AL 11.0 – 12.7`) | **`8.3× – 10.0×`**, `158K` session verified |
 
 ---
 
 ## Technical Deep Dives (Expandable)
 
 <details>
-<summary><b>⚙️ Thor HugePages Unified-Memory Tiers (Qwen4 1×–8×262K & Muse 1×1M)</b></summary>
+<summary><b>⚙️ Thor HugePages Unified-Memory Tiers (Single Qwen4 · Dual PP=2 Qwen4 · Single Muse 1×1M)</b></summary>
 
-| Engine & Tier | Slots × Context | `vm.nr_hugepages` | GPU Carveout | Engine VRAM | GPU Free | Notes |
+| Deployment Mode & Tier | Slots × Context | `vm.nr_hugepages` | Per-Node Carveout | Per-Node Engine VRAM | Per-Node GPU Free | Notes |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
-| **Qwen4 Single User** | `1 × 262K` | `16384` | `32.00 GiB` | `~27.5 GiB` | `~4.5 GiB` | `2 Tip + 4 Anchor` |
-| **Qwen4 Sweet Spot (Default)** | **`4 × 262K`** | **`21760`** | **`42.50 GiB`** | `~36.9 GiB` | **`~5.6 GiB`** | Best balance of solo speed & host RAM |
-| **Qwen4 Multi-Agent** | **`6 × 262K`** | **`24576`** | **`48.00 GiB`** | **`42.56 GiB`** | **`5.44 GiB`** | Optional `--kv-ram-cache-gb 3.0` L2 RAM cache |
-| **Qwen4 Max Concurrency** | `8 × 262K` | `24576` | `48.00 GiB` | `47.41 GiB` | `0.59 GiB` | `2.1M` total KV pool |
-| **Muse Full `1M` (Default)** | **`1 × 1M (1,048,576)`** | **`24870`** | **`48.57 GiB`** | **`41.10 GiB`** | **`7.48 GiB`** | **100% BF16 KV (`13.19G`)** + `8.79G` BF16 prefill cache |
-| **Muse Compact** | `1 × 262K` | `18432` | `36.00 GiB` | `31.30 GiB` | `4.70 GiB` | 100% BF16 KV (`3.39G`) + `8.79G` BF16 prefill cache |
+| **Single-Thor Qwen4 Single User** | `1 × 262K` | `16384` | `32.00 GiB` | `~27.5 GiB` | `~4.5 GiB` | `2 Tip + 4 Anchor` |
+| **Single-Thor Qwen4 Sweet Spot (Default)** | **`4 × 262K`** | **`21760`** | **`42.50 GiB`** | `~36.9 GiB` | **`~5.6 GiB`** | Best balance of solo speed & host RAM |
+| **Single-Thor Qwen4 Multi-Agent** | **`6 × 262K`** | **`24576`** | **`48.00 GiB`** | **`42.56 GiB`** | **`5.44 GiB`** | Optional `--kv-ram-cache-gb 3.0` L2 cache |
+| **Dual-Thor Qwen4 `PP=2` Full (Default)** | **`8 × 262K`** | **`24576` (each)** | **`48.00 GiB`** | **`~34.5G` (N1) / `~35.8G` (N2)** | **`~12.2 – 13.5 GiB`** | `5+5` QSA split + BF16 prefill expand cache |
+| **Single-Thor Muse Full `1M` (Default)** | **`1 × 1M (1,048,576)`** | **`24870`** | **`48.57 GiB`** | **`41.10 GiB`** | **`7.48 GiB`** | **100% BF16 KV (`13.19G`)** + `8.79G` BF16 prefill cache |
+| **Single-Thor Muse Compact** | `1 × 262K` | `18432` | `36.00 GiB` | `31.30 GiB` | `4.70 GiB` | 100% BF16 KV (`3.39G`) + `8.79G` BF16 prefill cache |
 
 </details>
 
 <details>
-<summary><b>📁 Repository Layout (Dual-Engine Single Repo)</b></summary>
+<summary><b>📁 Repository Layout (Unified Single-Thor + Dual-Thor PP=2 + Dual-Engine Repo)</b></summary>
 
 ```text
 pico-thor/
-├── DEPLOY_AGENT.md            # Zero-compile fresh-Thor deployment, hot-switch & client config playbook (Qwen4 & Muse)
+├── DEPLOY_AGENT.md            # Autonomous playbook for Single-Thor Qwen4, Dual-Thor PP=2 Qwen4 & Single-Thor Muse
 ├── Makefile                   # sm_110a dual-target build ('make' builds build/pico-qwen4 & build/pico-muse)
-├── serve-qwen4.sh             # Turnkey launcher for Qwen4-35B-A3B
-├── serve-muse.sh              # Turnkey launcher for Muse-Glimmer-1.5-30B 1M ctx
-├── install_service.sh         # Dual-engine systemd installer (--qwen4 / --muse, mutual-exclusion safe)
+├── serve-qwen4.sh             # Turnkey launcher for Single-Thor Qwen4-35B-A3B
+├── serve-qwen4-pp.sh          # Turnkey launcher for Dual-Thor PP=2 Qwen4-35B-A3B (--stage 1 / --stage 2 --peer IP)
+├── serve-muse.sh              # Turnkey launcher for Single-Thor Muse-Glimmer-1.5-30B 1M ctx
+├── install_service.sh         # systemd installer (--qwen4 / --qwen4-pp1 / --qwen4-pp2 / --muse, mutual-exclusion safe)
 ├── ensure_hugepages.sh        # DRIVE OS HugePages & partition-cleaner guard script
-├── src/                       # Engine 1: Qwen4-35B-A3B-NVFP4 + DFlash2-Agent + 27L ViT + HTTP/WebUI
-├── muse/                      # Engine 2: Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 + 1M BF16 KV + Dual APIs
+├── src/                       # Engine 1: Qwen4-35B-A3B (includes pp_wire.hpp / pp_pipeline.cu Wave-C2 PP=2 runtime)
+├── muse/                      # Engine 2: Muse-Glimmer-1.5-30B + DFlash-2 + 1M BF16 KV + Dual APIs
 ├── web/                       # Built-in zero-build GPU dashboard, /api-monitor & benchmark UI
-├── scripts/                   # setup_cuda13_thor.sh (v0.11.0 zero-compile dual-binary installer) & thor_bench.py
-└── tests/                     # test_antiloop / test_spec_tree / test_muse (22.79M ASan+UBSan checks) / test_sglang_api.py
+├── scripts/                   # setup_cuda13_thor.sh (v0.12.0 zero-compile installer), tune_pp2_network.sh, thor_bench.py
+└── tests/                     # test_loader / test_antiloop / test_spec_tree / test_muse / test_sglang_api.py
 ```
 
 </details>

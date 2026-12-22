@@ -452,7 +452,7 @@ int main(int argc, char** argv) {
             cudaMemGetInfo(&free_b, &total_b);
             json j = {
                 {"status", "ok"},
-                {"version", "0.11.0-cpp"},
+                {"version", "0.12.0-cpp"},
                 {"engine", "pico-thor"},
                 {"model", alias},
                 {"api_key", !api_key.empty()},

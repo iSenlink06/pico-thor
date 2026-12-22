@@ -175,8 +175,10 @@ private:
 struct EngineInfo {
     std::string model_dir;
     std::string alias = "qwen4-35b-a3b";
-    std::string version = "0.11.0-cpp";
+    std::string version = "0.12.0-cpp";
     std::string commit;
+    int32_t pp_stage = 0;
+    int32_t pp_split = 0;
     int32_t max_slots = 4;
     int32_t max_context = 262144;
     bool enable_dflash = true;
