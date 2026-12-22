@@ -743,7 +743,9 @@ void PicoHttpServer::Impl::handle_openai_chat(PicoHttpServer& self, const httpli
 
     const size_t n_imgs = rp.images.size();
     const int32_t prompt_len = static_cast<int32_t>(rp.prompt_ids.size());
-    const bool starts_in_think = (!rp.prompt_ids.empty() && rp.prompt_ids.back() == TOK_THINK_O);
+    const bool starts_in_think = (!rp.prompt_ids.empty() &&
+        (rp.prompt_ids.back() == TOK_THINK_O ||
+         (rp.prompt_ids.size() >= 2 && rp.prompt_ids[rp.prompt_ids.size() - 2] == TOK_THINK_O && rp.prompt_ids.back() == 198)));
     const std::vector<std::string> stop_strs = extract_stop_strings(body, "stop");
     bool include_usage = false;
     if (body.contains("stream_options") && body["stream_options"].is_object()) {
@@ -1383,7 +1385,9 @@ void PicoHttpServer::Impl::handle_anthropic_messages(PicoHttpServer& self, const
 
     const size_t n_imgs = rp.images.size();
     const int32_t prompt_len = static_cast<int32_t>(rp.prompt_ids.size());
-    const bool starts_in_think = (!rp.prompt_ids.empty() && rp.prompt_ids.back() == TOK_THINK_O);
+    const bool starts_in_think = (!rp.prompt_ids.empty() &&
+        (rp.prompt_ids.back() == TOK_THINK_O ||
+         (rp.prompt_ids.size() >= 2 && rp.prompt_ids[rp.prompt_ids.size() - 2] == TOK_THINK_O && rp.prompt_ids.back() == 198)));
     const std::vector<std::string> stop_seqs = extract_stop_strings(body, "stop_sequences");
 
     GenRequest gr = build_gen_request(self, body, "anthropic", "/v1/messages",
@@ -1863,7 +1867,9 @@ void PicoHttpServer::Impl::handle_openai_responses(PicoHttpServer& self, const h
 
     const size_t n_imgs = rp.images.size();
     const int32_t prompt_len = static_cast<int32_t>(rp.prompt_ids.size());
-    const bool starts_in_think = (!rp.prompt_ids.empty() && rp.prompt_ids.back() == TOK_THINK_O);
+    const bool starts_in_think = (!rp.prompt_ids.empty() &&
+        (rp.prompt_ids.back() == TOK_THINK_O ||
+         (rp.prompt_ids.size() >= 2 && rp.prompt_ids[rp.prompt_ids.size() - 2] == TOK_THINK_O && rp.prompt_ids.back() == 198)));
 
     GenRequest gr = build_gen_request(self, body, "openai", "/v1/responses",
                                       std::move(rp.prompt_ids), std::move(rp.images),
@@ -3097,7 +3103,9 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
                     }
                     RenderedPrompt rp = this->render_chat_prompt(self, msgs, tools, rbody);
                     this->validate_prompt_len(self, rp.prompt_ids);
-                    starts_in_think_out = (!rp.prompt_ids.empty() && rp.prompt_ids.back() == TOK_THINK_O);
+                    starts_in_think_out = (!rp.prompt_ids.empty() &&
+                        (rp.prompt_ids.back() == TOK_THINK_O ||
+                         (rp.prompt_ids.size() >= 2 && rp.prompt_ids[rp.prompt_ids.size() - 2] == TOK_THINK_O && rp.prompt_ids.back() == 198)));
                     return this->build_gen_request(self, rbody, "bench", path,
                                                    std::move(rp.prompt_ids), std::move(rp.images),
                                                    spec.max_tokens, "max_tokens", nullptr);
@@ -3908,10 +3916,13 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
     // ---- OpenAI / Anthropic Models ----
     auto make_model_obj = [&self](const std::string& id) {
         auto info = self.runner_.info();
+        const std::string desc = "Qwen3.8-Flash-Next-NVFP4 on Dual NVIDIA DRIVE Thor PP=2 (pico-thor, " +
+                                 std::to_string(info.max_slots) + "x" + std::to_string(info.max_context) +
+                                 " ctx, tools" + (info.enable_vision ? ", vision" : "") + ", reasoning)";
         return ojson{
             {"id", id},
             {"display_name", id},
-            {"description", "Qwen4-35B-A3B-NVFP4 on NVIDIA DRIVE Thor (pico-thor, 262K ctx, tools, vision, reasoning)"},
+            {"description", desc},
             {"object", "model"},
             {"created", 1740000000},
             {"owned_by", "pico-thor"},

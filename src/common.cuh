@@ -23,33 +23,36 @@
 namespace pico {
 
 // ============================================================================
-// Exact Qwen4-35B-A3B-NVFP4 + DFlash2 Architecture Constants
+// Exact Qwen3.8-Flash-Next-NVFP4 + DFlash2 Architecture Constants
 // ============================================================================
-constexpr int kHidden        = 2048;
+constexpr int kHidden        = 2560;
 constexpr int kHC            = 4;
-constexpr int kHCDim         = kHC * kHidden;      // 8192
-constexpr int kHCRank        = 256;
-constexpr int kLayers        = 40;
+constexpr int kHCDim         = kHC * kHidden;      // 10240
+constexpr int kHCRank        = 320;
+constexpr int kLayers        = 48;
 constexpr int kVocab         = 248320;
 constexpr float kRmsEps      = 1e-6f;
 constexpr float kRopeTheta   = 10000000.0f;        // 1e7
 
-// Gated DeltaNet (30 layers: i % 4 != 3)
+// Gated DeltaNet (36 layers: i % 4 != 3; 18 per PP=2 stage)
 constexpr int kGdnKHeads     = 16;
-constexpr int kGdnVHeads     = 32;
+constexpr int kGdnVHeads     = 48;
+constexpr int kGdnVPerK      = kGdnVHeads / kGdnKHeads; // 3
 constexpr int kGdnHeadDim    = 128;
-constexpr int kGdnQKVDim     = 2 * kGdnKHeads * kGdnHeadDim + kGdnVHeads * kGdnHeadDim; // 8192
-constexpr int kGdnVDim       = kGdnVHeads * kGdnHeadDim;                                // 4096
+constexpr int kGdnQKSingle   = kGdnKHeads * kGdnHeadDim;                                // 2048
+constexpr int kGdnQKVDim     = 2 * kGdnKHeads * kGdnHeadDim + kGdnVHeads * kGdnHeadDim; // 10240
+constexpr int kGdnVDim       = kGdnVHeads * kGdnHeadDim;                                // 6144
 constexpr int kGdnConvK      = 4;
-constexpr int kGdnLayers     = 30;
+constexpr int kGdnLayers     = 36;
 
-// Qwen Sparse Attention + Indexer (10 layers: i % 4 == 3 -> 3,7,11,15,19,23,27,31,35,39)
-constexpr int kQsaLayers     = 10;
-constexpr int kQsaQHeads     = 16;
+// Qwen Sparse Attention + Indexer (12 layers: i % 4 == 3 -> 3,7,11,15,19,23 | 27,31,35,39,43,47)
+constexpr int kQsaLayers     = 12;
+constexpr int kQsaQHeads     = 24;
 constexpr int kQsaKVHeads    = 2;
+constexpr int kQsaGqaRatio   = kQsaQHeads / kQsaKVHeads;     // 12
 constexpr int kQsaHeadDim    = 256;
-constexpr int kQsaQDim       = kQsaQHeads * kQsaHeadDim;     // 4096
-constexpr int kQsaQGateDim   = kQsaQHeads * kQsaHeadDim * 2; // 8192
+constexpr int kQsaQDim       = kQsaQHeads * kQsaHeadDim;     // 6144
+constexpr int kQsaQGateDim   = kQsaQHeads * kQsaHeadDim * 2; // 12288
 constexpr int kQsaKVDim      = kQsaKVHeads * kQsaHeadDim;    // 512
 constexpr int kQsaRopeDim    = 64;                           // 25% of 256
 constexpr int kIdxQHeads     = 4;
@@ -61,48 +64,50 @@ constexpr int kIdxBudget     = 2048;
 constexpr int kIdxTopBlocks  = kIdxBudget / kIdxCompRatio;   // 512
 
 // Sparse MoE + Shared Expert
-constexpr int kExperts       = 256;
-constexpr int kTopK          = 8;
-constexpr int kMoeFF         = 512;
-constexpr int kSharedFF      = 512;
+constexpr int kExperts       = 512;
+constexpr int kTopK          = 10;
+constexpr int kMoeFF         = 640;
+constexpr int kSharedFF      = 640;
 
 // Layer-1 PLE (Per-Layer N-gram Embedding)
 constexpr int kPleLayer      = 1;
 constexpr int kPleNgram      = 3;
 constexpr int kPleHeads      = 16;    // 8 bigram + 8 trigram
-constexpr int kPleHeadDim    = 128;
-constexpr int kPleEmbedDim   = 2048;  // 16 * 128
+constexpr int kPleHeadDim    = 160;
+constexpr int kPleEmbedDim   = 2560;  // 16 * 160
 constexpr int kPleConvK      = 4;
 constexpr int kPleConvDil    = 3;
 constexpr int kPleStateLen   = (kPleConvK - 1) * kPleConvDil; // 9
 constexpr int kPleNumShards  = 128;
-constexpr int kPleShardRows  = 1250028;
+constexpr int kPleShardRows  = 2500012;
 constexpr int kEosTokenId        = 248044;
 constexpr int kImEndTokenId      = 248046;
 constexpr int kThinkOpenTokenId  = 248068;
 constexpr int kThinkCloseTokenId = 248069;
 
-// DFlash2 Speculative Drafter
+// DFlash2 Speculative Drafter (incoai/Qwen3.8-Flash-Next-DFlash2)
 constexpr int kDfLayers      = 5;
-constexpr int kDfQHeads      = 16;
-constexpr int kDfKVHeads     = 2;
+constexpr int kDfQHeads      = 32;
+constexpr int kDfKVHeads     = 8;
+constexpr int kDfGqaRatio    = kDfQHeads / kDfKVHeads;   // 4
 constexpr int kDfHeadDim     = 128;
-constexpr int kDfQDim        = kDfQHeads * kDfHeadDim;   // 2048
-constexpr int kDfKVDim       = kDfKVHeads * kDfHeadDim;  // 256
-constexpr int kDfFF          = 6144;
+constexpr int kDfQDim        = kDfQHeads * kDfHeadDim;   // 4096
+constexpr int kDfKVDim       = kDfKVHeads * kDfHeadDim;  // 1024
+constexpr int kDfFF          = 7680;
 constexpr int kDfWindow      = 2048;
 constexpr int kDfRingCap     = 2064;  // 2048 + 16 headroom
 constexpr int kDfBlock       = 8;     // 1 anchor + 7 draft tokens
 constexpr int kDfDrafts      = kDfBlock - 1; // 7
 constexpr int kDfMaskToken   = 248077;
+constexpr float kDfRopeTheta = 10000.0f;
 constexpr int kDfConvTaps    = 2;
 constexpr int kDfConvGroup   = 16;
-constexpr int kDfConvNGroups = kHidden / kDfConvGroup;   // 128
-constexpr int kDfConvProjDim = 2 * kDfConvTaps * kDfConvNGroups; // 512
+constexpr int kDfConvNGroups = kHidden / kDfConvGroup;   // 160
+constexpr int kDfConvProjDim = 2 * kDfConvTaps * kDfConvNGroups; // 640
 constexpr int kDfSelRank     = 256;
 constexpr int kDfSelTopK     = 16;
 constexpr int kDfNumTaps     = 5;
-constexpr int kDfTapLayers[kDfNumTaps] = {19, 23, 27, 31, 35};
+constexpr int kDfTapLayers[kDfNumTaps] = {5, 15, 25, 35, 45};
 
 // Native Qwen4-VL Vision Encoder (model.visual.*: 27-layer ViT + 2x2 Spatial Merger, 851.8 MiB BF16)
 constexpr int   kVisDepth          = 27;
@@ -270,7 +275,7 @@ __host__ __device__ inline constexpr bool is_qsa_layer(int l) { return (l & 3) =
 __host__ __device__ inline constexpr int qsa_idx_of(int l) { return l >> 2; }
 __host__ __device__ inline constexpr int gdn_idx_of(int l) { return l - (l >> 2); }
 __host__ __device__ inline constexpr int df_tap_slot(int l) {
-    return (l == 19) ? 0 : (l == 23) ? 1 : (l == 27) ? 2 : (l == 31) ? 3 : (l == 35) ? 4 : -1;
+    return (l == 5) ? 0 : (l == 15) ? 1 : (l == 25) ? 2 : (l == 35) ? 3 : (l == 45) ? 4 : -1;
 }
 
 // ============================================================================

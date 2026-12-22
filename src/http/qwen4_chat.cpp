@@ -148,8 +148,9 @@ std::string normalize_effort_alias(std::string raw) {
     if (s.empty()) return "";
     if (s == "off" || s == "none" || s == "disabled" || s == "false" || s == "0") return "off";
     if (s == "low" || s == "minimal" || s == "min") return "low";
-    if (s == "high" || s == "medium" || s == "med" || s == "default" || s == "auto") return "high";
-    if (s == "xhigh" || s == "x_high" || s == "extra_high" || s == "very_high" || s == "max") return "xhigh";
+    if (s == "medium" || s == "med") return "medium";
+    if (s == "xhigh" || s == "x_high" || s == "extra_high" || s == "very_high" || s == "max" ||
+        s == "high" || s == "default" || s == "auto") return "xhigh";
     return "";
 }
 
@@ -362,21 +363,23 @@ std::string Qwen4ChatEncoder::normalize_thinking_controls(
     const std::string& reasoning_effort) {
     if (!reasoning_effort.empty() &&
         reasoning_effort != "xhigh" && reasoning_effort != "high" &&
+        reasoning_effort != "medium" &&
         reasoning_effort != "low" && reasoning_effort != "off") {
         throw std::invalid_argument("unsupported reasoning_effort value: " + reasoning_effort);
     }
+    const std::string mapped = (reasoning_effort == "high") ? "xhigh" : reasoning_effort;
     if (!enable_thinking.has_value()) {
-        return reasoning_effort.empty() ? "high" : reasoning_effort;
+        return mapped.empty() ? "xhigh" : mapped;
     }
     if (!*enable_thinking) {
-        if (reasoning_effort.empty() || reasoning_effort == "off") return "off";
+        if (mapped.empty() || mapped == "off") return "off";
         throw std::invalid_argument("conflict thinking settings: enable_thinking=false with reasoning_effort=" + reasoning_effort);
     }
     // *enable_thinking == true
-    if (reasoning_effort == "off") {
+    if (mapped == "off") {
         throw std::invalid_argument("conflict thinking settings: enable_thinking=true with reasoning_effort=off");
     }
-    return reasoning_effort.empty() ? "high" : reasoning_effort;
+    return mapped.empty() ? "xhigh" : mapped;
 }
 
 std::pair<std::optional<bool>, std::string> Qwen4ChatEncoder::resolve_thinking_from_body(const ojson& body) {
@@ -461,11 +464,11 @@ std::pair<std::optional<bool>, std::string> Qwen4ChatEncoder::resolve_thinking_f
     if (eff == "off") {
         return {false, "off"};
     }
-    if (eff == "low" || eff == "high" || eff == "xhigh") {
-        return {true, eff};
+    if (eff == "low" || eff == "medium" || eff == "high" || eff == "xhigh") {
+        return {true, eff == "high" ? "xhigh" : eff};
     }
     if (enable_thinking.has_value()) {
-        return {enable_thinking, *enable_thinking ? "high" : "off"};
+        return {enable_thinking, *enable_thinking ? "xhigh" : "off"};
     }
     return {std::nullopt, ""};
 }
@@ -756,26 +759,44 @@ std::vector<EncodeSegment> Qwen4ChatEncoder::tool_call_segments(const ojson& tc,
 void Qwen4ChatEncoder::render_tools_block(std::vector<EncodeSegment>& segs, const ojson& tools_norm) const {
     add_sp(segs,
            "# Tools\n\n"
-           "You may call one or more functions to assist with the user query.\n\n"
-           "You are provided with function signatures within <tools></tools> XML tags:\n"
-           "<tools>\n",
+           "You have access to the following functions:\n\n"
+           "<tools>",
            "tools/prose");
     for (const auto& t : tools_norm) {
-        add_dt(segs, py_json_dumps(t), "tools/schema");
         add_sp(segs, "\n", "tools/sep");
+        add_dt(segs, py_json_dumps(t), "tools/schema");
     }
     add_sp(segs,
-           "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+           "\n</tools>\n\n"
+           "If you choose to call a function ONLY reply in the following format with NO suffix:\n\n",
            "tools/prose2");
     add_sp(segs, std::string(kToolCallO) + "\n", "tools/ex");
     add_dt(segs,
-           "<function={function-name}>\n"
-           "<parameter={parameter-name}>\n"
-           "{parameter-value}\n"
+           "<function=example_function_name>\n"
+           "<parameter=example_parameter_1>\n"
+           "value_1\n"
+           "</parameter>\n"
+           "<parameter=example_parameter_2>\n"
+           "This is the value for the second parameter\n"
+           "that can span\n"
+           "multiple lines\n"
            "</parameter>\n"
            "</function>\n",
            "tools/ex");
     add_sp(segs, kToolCallC, "tools/ex");
+    add_sp(segs,
+           "\n\n<IMPORTANT>\n"
+           "Reminder:\n"
+           "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within ",
+           "tools/rem1");
+    add_sp(segs, std::string(kToolCallO) + kToolCallC, "tools/rem_tag");
+    add_sp(segs,
+           " XML tags\n"
+           "- Required parameters MUST be specified\n"
+           "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+           "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+           "</IMPORTANT>",
+           "tools/rem2");
 }
 
 void Qwen4ChatEncoder::render_content(std::vector<EncodeSegment>& segs, const ojson& content,
@@ -850,12 +871,12 @@ void Qwen4ChatEncoder::render_user(std::vector<EncodeSegment>& segs, const ojson
 }
 
 void Qwen4ChatEncoder::render_tool(std::vector<EncodeSegment>& segs, const ojson& m) const {
-    add_sp(segs, std::string(kImStart) + "tool\n", "tool/role");
+    add_sp(segs, "\n<tool_response>\n", "tool/open");
     auto c_it = m.find("content");
     if (c_it != m.end()) {
         render_content(segs, *c_it, "tool/content", false);
     }
-    add_sp(segs, std::string("\n") + kImEnd + "\n", "tool/role");
+    add_sp(segs, "\n</tool_response>", "tool/close");
 }
 
 void Qwen4ChatEncoder::render_assistant(std::vector<EncodeSegment>& segs, const ojson& m) const {
@@ -866,7 +887,6 @@ void Qwen4ChatEncoder::render_assistant(std::vector<EncodeSegment>& segs, const 
         render_content(content_block, *c_it, "asst/content", true);
     }
 
-    // Canonicalize outer data-text boundaries (exact match to encoding_qwen4.py)
     for (auto& seg : content_block) {
         if (seg.text.empty()) continue;
         if (seg.allow_special) break;
@@ -880,19 +900,41 @@ void Qwen4ChatEncoder::render_assistant(std::vector<EncodeSegment>& segs, const 
         if (!it->text.empty()) break;
     }
 
-    add_sp(segs, kThinkO, "asst/think", true);
+    bool emit_think = true;
+    std::string rtxt;
     if (auto r_it = m.find("reasoning_content"); r_it != m.end()) {
-        std::string rtxt = unicode_strip(reasoning_to_text(*r_it));
-        add_dt(segs, std::move(rtxt), "asst/think", true);
+        if (r_it->is_array() && r_it->empty()) {
+            // Sentinel placed by normalize_messages(!preserve_thinking) for turns prior to last user query
+            emit_think = false;
+        } else {
+            rtxt = unicode_strip(reasoning_to_text(*r_it));
+        }
     }
-    add_sp(segs, kThinkC, "asst/think", true);
+    if (emit_think) {
+        add_sp(segs, std::string(kThinkO) + "\n", "asst/think", true);
+        if (!rtxt.empty()) {
+            add_dt(segs, std::move(rtxt), "asst/think", true);
+        }
+        add_sp(segs, std::string("\n") + kThinkC + "\n\n", "asst/think", true);
+    }
 
+    bool has_content = false;
     for (auto& seg : content_block) {
-        if (!seg.text.empty()) segs.push_back(std::move(seg));
+        if (!seg.text.empty()) {
+            has_content = true;
+            segs.push_back(std::move(seg));
+        }
     }
 
     if (auto tc_it = m.find("tool_calls"); tc_it != m.end() && tc_it->is_array()) {
+        bool first_tc = true;
         for (const auto& tc : *tc_it) {
+            if (first_tc) {
+                if (has_content) add_sp(segs, "\n\n", "tc/sep", true);
+                first_tc = false;
+            } else {
+                add_sp(segs, "\n", "tc/sep", true);
+            }
             auto tsegs = tool_call_segments(tc, true);
             segs.insert(segs.end(), tsegs.begin(), tsegs.end());
         }
@@ -910,40 +952,83 @@ std::vector<EncodeSegment> Qwen4ChatEncoder::encode(
     ojson msgs = normalize_messages(messages, opts.preserve_thinking);
     ojson tools_norm = normalize_tools(tools);
 
-    // Prepend reasoning effort system message
-    {
-        ojson effort_msg = ojson::object();
-        effort_msg["role"] = "system";
-        effort_msg["content"] = "Reasoning effort is set to " + eff + ".";
-        msgs.insert(msgs.begin(), std::move(effort_msg));
-    }
-
-    int tools_target = -1;
-    if (!tools_norm.empty()) {
-        if (!msgs.empty() && json_str_or_empty(msgs[0], "role") == "system") {
-            tools_target = 0;
-        } else {
-            ojson sys_msg = ojson::object();
-            sys_msg["role"] = "system";
-            sys_msg["content"] = "";
-            msgs.insert(msgs.begin(), std::move(sys_msg));
-            tools_target = 0;
-        }
+    // Official Qwen3.8-Flash-Next chat_template.jinja reasoning_instructions
+    std::string reasoning_instructions;
+    if (eff == "xhigh" || eff == "high") {
+        reasoning_instructions =
+            "Reasoning effort is set to xhigh. Please think carefully through the task, "
+            "validate key assumptions, consider plausible alternatives, and prioritize "
+            "correctness, consistency, and clarity in the final answer.";
+    } else if (eff == "low") {
+        reasoning_instructions =
+            "Reasoning effort is set to low. Keep your thinking brief and focused, "
+            "moving directly to the conclusion without unnecessary elaboration.";
     }
 
     std::vector<EncodeSegment> segs;
-    segs.reserve(msgs.size() * 4 + 8);
-    for (size_t i = 0; i < msgs.size(); ++i) {
+    segs.reserve(msgs.size() * 4 + 12);
+
+    // Leading system block (merges reasoning_instructions + # Tools + messages[0] system content)
+    size_t start_idx = 0;
+    std::vector<EncodeSegment> sys0_segs;
+    bool has_sys0_text = false;
+    if (!msgs.empty() && json_str_or_empty(msgs[0], "role") == "system") {
+        if (auto c_it = msgs[0].find("content"); c_it != msgs[0].end()) {
+            render_content(sys0_segs, *c_it, "sys/content", false);
+            for (auto& s : sys0_segs) {
+                if (!s.allow_special) s.text = unicode_strip(s.text);
+                if (!s.text.empty()) has_sys0_text = true;
+            }
+        }
+        start_idx = 1;
+    }
+
+    if (!tools_norm.empty()) {
+        add_sp(segs, std::string(kImStart) + "system\n", "sys/role");
+        if (!reasoning_instructions.empty()) {
+            add_dt(segs, reasoning_instructions + "\n\n", "sys/effort");
+        }
+        render_tools_block(segs, tools_norm);
+        if (has_sys0_text) {
+            add_sp(segs, "\n\n", "sys/sep");
+            for (auto& s : sys0_segs) {
+                if (!s.text.empty()) segs.push_back(std::move(s));
+            }
+        }
+        add_sp(segs, std::string(kImEnd) + "\n", "sys/role");
+    } else if (!reasoning_instructions.empty() || has_sys0_text) {
+        add_sp(segs, std::string(kImStart) + "system\n", "sys/role");
+        if (!reasoning_instructions.empty()) {
+            add_dt(segs, reasoning_instructions, "sys/effort");
+            if (has_sys0_text) add_sp(segs, "\n\n", "sys/sep");
+        }
+        if (has_sys0_text) {
+            for (auto& s : sys0_segs) {
+                if (!s.text.empty()) segs.push_back(std::move(s));
+            }
+        }
+        add_sp(segs, std::string(kImEnd) + "\n", "sys/role");
+    }
+
+    for (size_t i = start_idx; i < msgs.size(); ++i) {
         const auto& m = msgs[i];
         std::string role = json_str_or_empty(m, "role");
         if (role == "system") {
-            render_system(segs, m, (static_cast<int>(i) == tools_target) ? &tools_norm : nullptr);
+            render_system(segs, m, nullptr);
         } else if (role == "user") {
             render_user(segs, m);
         } else if (role == "assistant") {
             render_assistant(segs, m);
         } else if (role == "tool") {
+            const bool prev_is_tool = (i > start_idx && json_str_or_empty(msgs[i - 1], "role") == "tool");
+            const bool next_is_tool = (i + 1 < msgs.size() && json_str_or_empty(msgs[i + 1], "role") == "tool");
+            if (!prev_is_tool) {
+                add_sp(segs, std::string(kImStart) + "user", "tool/user_open");
+            }
             render_tool(segs, m);
+            if (!next_is_tool) {
+                add_sp(segs, std::string(kImEnd) + "\n", "tool/user_close");
+            }
         } else {
             throw std::invalid_argument("unsupported message role: " + role);
         }
@@ -951,9 +1036,10 @@ std::vector<EncodeSegment> Qwen4ChatEncoder::encode(
 
     if (opts.add_generation_prompt) {
         add_sp(segs, std::string(kImStart) + "assistant\n", "gen", false);
-        add_sp(segs, kThinkO, "gen", false);
         if (eff == "off") {
-            add_sp(segs, kThinkC, "gen", false);
+            add_sp(segs, std::string(kThinkO) + "\n\n" + kThinkC + "\n\n", "gen", false);
+        } else {
+            add_sp(segs, std::string(kThinkO) + "\n", "gen", false);
         }
     }
     return segs;
@@ -1028,6 +1114,11 @@ ParsedAssistantOutput parse_assistant_response_ids_strict(
     size_t first_tc = find_after(TOK_TOOL_CALL_O, start);
     if (first_tc == std::string::npos) first_tc = end_pos;
     std::string prefix = decode_slice(start, first_tc);
+    if (start > 0) {
+        size_t trim_nl = 0;
+        while (trim_nl < prefix.size() && trim_nl < 2 && prefix[trim_nl] == '\n') ++trim_nl;
+        if (trim_nl > 0) prefix.erase(0, trim_nl);
+    }
     if (!prefix.empty()) result.content = std::move(prefix);
     if (first_tc == end_pos) return result;
 
@@ -1134,6 +1225,11 @@ ParsedAssistantOutput safe_parse_assistant_output(
             }
             plain.append(decode_slice(i, next_tc));
             i = next_tc;
+        }
+        if (start > 0) {
+            size_t trim_nl = 0;
+            while (trim_nl < plain.size() && trim_nl < 2 && plain[trim_nl] == '\n') ++trim_nl;
+            if (trim_nl > 0) plain.erase(0, trim_nl);
         }
         if (!plain.empty()) out.content = std::move(plain);
         return out;

@@ -25,18 +25,29 @@
 
 namespace pico {
 
+enum class PpRole : int {
+    SINGLE  = 0, // [0, 48) full single-board execution
+    STAGE_A = 1, // [0, 24) Stage A worker daemon (.125: embed + PLE + layers 0..23)
+    STAGE_B = 2, // [24, 48) Stage B coordinator + HTTP server (.132: layers 24..47 + final_hc + lm_head + DFlash2)
+};
+
 struct EngineConfig {
     std::string target_dir;
     std::string dflash2_dir;            // empty to disable DFlash2
     std::string lora_dir;               // optional abliteration LoRA dir/file
     DenseDType dense_dtype = DenseDType::BF16;
-    KvDType    kv_dtype    = KvDType::FP8;
+    KvDType    kv_dtype    = KvDType::BF16; // 100% Zero-Loss Native BF16 default!
     int        max_slots   = 4;
     int        max_context = 262144;
     bool       enable_dflash = true;
     bool       enable_vision = true;
     double     kv_ram_cache_gb   = 0.0;  // Optional L2 compact GPU-RAM prefix cache in GiB (0 = disabled by default!)
     int        kv_ram_min_tokens = 4096; // Minimum checkpoint tokens eligible for L2-RAM offload
+    PpRole     pp_role     = PpRole::SINGLE;
+    int        layer_begin = 0;
+    int        layer_end   = kLayers;
+    std::string pp_host    = "127.0.0.1";
+    int        pp_port     = 39680;
 };
 
 struct VisionImageInput {
@@ -127,7 +138,10 @@ struct PrefixCheckpoint {
     GpuBuf df_v_ring;    // [5, kDfRingCap, 2, 128] BF16 (only allocated if has_df_ring)
 };
 
+class Engine;
+
 struct SlotState {
+    Engine* owner = nullptr;
     int  slot_id = 0;
     bool in_use = false;
     int  seq_len = 0;
@@ -368,6 +382,10 @@ public:
     bool run_mixed_agent_selftest();
     bool run_ddtree_audit(const std::vector<int32_t>& prompt_ids);
     void run_profile(int prefill_len);
+    int  run_stage_a_worker();
+    bool is_stage_a() const { return cfg_.pp_role == PpRole::STAGE_A; }
+    bool is_stage_b() const { return cfg_.pp_role == PpRole::STAGE_B; }
+    void pp_notify_slot_reset(int slot_id);
 
     void set_dflash_enabled(bool en) { cfg_.enable_dflash = en; }
     void set_token_class_table(const TokenClassTable* tbl) { tok_class_tbl_ = tbl; }
@@ -475,6 +493,23 @@ private:
                          bool is_sticky_sys = false);
     void restore_checkpoint(SlotState& slot, int ckpt_idx, bool restore_df_ring);
     void clone_checkpoint_from_slot(SlotState& dst, const SlotState& src, int ckpt_idx, bool restore_df_ring);
+    void clone_checkpoint_gpu_only(SlotState& dst, const SlotState& src, int ckpt_idx);
+    int  aux_tap_stride() const { return is_stage_a() ? (2 * kHidden) : (kDfNumTaps * kHidden); }
+    bool pp_has_ple_local() const { return layer_begin_ <= kPleLayer && kPleLayer < layer_end_; }
+
+    // Dual-Thor PP=2 Stage B -> Stage A RPC helpers
+    void pp_send_slot_op(uint32_t sub_op, int slot_id, int src_slot_id = 0, int ckpt_idx = 0,
+                         int pos = 0, bool is_sticky_sys = false,
+                         int32_t prev0 = kEosTokenId, int32_t prev1 = kEosTokenId, int32_t mrope_delta = 0);
+    void pp_send_l2_op(uint32_t sub_op, int slot_id = 0, int ck_idx = 0, int min_tokens = 0,
+                       int kv_dt = 0, int pos = 0, uint64_t ram_bytes = 0,
+                       uint64_t pin_hash = 0, uint64_t full_hash64 = 0);
+    void pp_send_commit_batch(int B, const int* slot_ids, const int* pos_starts,
+                              const int* n_commits, int verify_blk, bool is_tree,
+                              const uint8_t commit_paths[][kMaxTreeNodes]);
+    void pp_forward_batch_stage_b(int B, const int* slot_ids, const int32_t* h_tokens_flat,
+                                  int blk, bool is_tree, bool update_state, bool do_defer,
+                                  bool capture_aux, int lm_mode);
     int  pick_tip_ckpt_slot(const SlotState& slot, int new_pos = 0, bool is_sticky_sys = false) const;
     int  pick_anchor_ckpt_slot(const SlotState& slot, int new_pos) const;
     void join_bg_ple();
@@ -488,6 +523,20 @@ private:
     EngineConfig cfg_;
     ModelWeights weights_;
     KvL2Cache    l2_cache_;
+    int          layer_begin_ = 0;
+    int          layer_end_   = kLayers;
+    int          qsa_begin_   = 0;
+    int          qsa_end_     = kQsaLayers;
+    int          gdn_begin_   = 0;
+    int          gdn_end_     = kGdnLayers;
+    int          pp_fd_       = -1;
+    bool         pp_ready_    = false;
+    bool         pp_varlen_capture_aux_ = false;
+    GpuBuf       d_pp_mrope_tmp_;
+    GpuBuf       d_pp_vis_tmp_;
+    uint16_t*    h_pp_hyper_pinned_[2] = {nullptr, nullptr};
+    uint16_t*    h_pp_aux_pinned_[2]   = {nullptr, nullptr};
+    cudaEvent_t  ev_pp_h2d_[2]         = {nullptr, nullptr};
     int          slot_tip_ckpts_    = kSlotTipCkpts;
     int          slot_anchor_ckpts_ = kSlotAnchorCkpts;
     int          slot_total_ckpts_  = kSlotTotalCkpts;

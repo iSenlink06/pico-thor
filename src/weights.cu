@@ -127,13 +127,21 @@ bool ModelWeights::load(const std::string& target_dir,
                         const std::string& lora_dir,
                         DenseDType dense_dtype,
                         std::string& err,
-                        bool enable_vision) {
+                        bool enable_vision,
+                        int l_begin,
+                        int l_end) {
     auto t0 = std::chrono::steady_clock::now();
     dense_dtype_ = dense_dtype;
+    layer_begin  = std::max(0, l_begin);
+    layer_end    = std::min(kLayers, l_end);
 
     SafetensorsRepo repo;
     if (!repo.open(target_dir, err)) return false;
-    if (!ple_disk.init(repo, err)) return false;
+    const bool need_ple = (kPleLayer >= layer_begin && kPleLayer < layer_end) &&
+                          (std::getenv("PICO_SKIP_PLE") == nullptr);
+    if (need_ple) {
+        if (!ple_disk.init(repo, err)) return false;
+    }
 
     FileCache fc(repo.files());
 
@@ -310,21 +318,28 @@ bool ModelWeights::load(const std::string& target_dir,
     try {
         const std::string mp = "model.language_model.";
 
-        fprintf(stderr, "[pico-qwen4] Loading embed_tokens, lm_head, hyper_connection_mixer...\n");
-        embed_tokens = load_bf16_raw(mp + "embed_tokens.weight", (size_t)kVocab * kHidden);
-        if (!embed_tokens) { cleanup(); return false; }
-
-        if (!load_dense(repo, fc, "lm_head.weight", kVocab, kHidden, lm_head, true)) {
-            cleanup(); return false;
+        fprintf(stderr, "[pico-qwen38] Loading stage layers [%d..%d) from %s (%zu shards)...\n",
+                layer_begin, layer_end, target_dir.c_str(), repo.files().size());
+        const bool need_embed = (layer_begin == 0 || !dflash2_dir.empty()) &&
+                                (std::getenv("PICO_SKIP_EMBED") == nullptr);
+        if (need_embed) {
+            embed_tokens = load_bf16_raw(mp + "embed_tokens.weight", (size_t)kVocab * kHidden);
+            if (!embed_tokens) { cleanup(); return false; }
         }
 
-        final_hc.hc_norm = load_bf16_raw(mp + "hyper_connection_mixer.hc_norm.weight", kHCDim);
-        if (!final_hc.hc_norm) { cleanup(); return false; }
-        if (!load_dense(repo, fc, mp + "hyper_connection_mixer.input_mix_weight_down.weight", kHCRank, kHCDim, final_hc.down, true)) {
-            cleanup(); return false;
-        }
-        if (!load_dense(repo, fc, mp + "hyper_connection_mixer.input_mix_weight_up.weight", kHCDim, kHCRank, final_hc.up, true)) {
-            cleanup(); return false;
+        if (layer_end == kLayers) {
+            if (!load_dense(repo, fc, "lm_head.weight", kVocab, kHidden, lm_head, true)) {
+                cleanup(); return false;
+            }
+
+            final_hc.hc_norm = load_bf16_raw(mp + "hyper_connection_mixer.hc_norm.weight", kHCDim);
+            if (!final_hc.hc_norm) { cleanup(); return false; }
+            if (!load_dense(repo, fc, mp + "hyper_connection_mixer.input_mix_weight_down.weight", kHCRank, kHCDim, final_hc.down, true)) {
+                cleanup(); return false;
+            }
+            if (!load_dense(repo, fc, mp + "hyper_connection_mixer.input_mix_weight_up.weight", kHCDim, kHCRank, final_hc.up, true)) {
+                cleanup(); return false;
+            }
         }
 
         auto load_hc = [&](const std::string& pfx, HC4Weights& h) -> bool {
@@ -336,12 +351,12 @@ bool ModelWeights::load(const std::string& target_dir,
             return true;
         };
 
-        // Load all 40 layers
+        // Load assigned layer range [layer_begin .. layer_end)
         std::vector<float> h_s2(kExperts);
-        for (int l = 0; l < kLayers; ++l) {
+        for (int l = layer_begin; l < layer_end; ++l) {
             LayerWeights& lw = layers[l];
             lw.is_qsa = is_qsa_layer(l);
-            lw.has_ple = (l == kPleLayer);
+            lw.has_ple = (l == kPleLayer) && need_ple;
             const std::string lp = mp + "layers." + std::to_string(l) + ".";
 
             if (!load_hc(lp + "attn_hyper_connection.", lw.attn_hc)) { cleanup(); return false; }
@@ -548,7 +563,7 @@ bool ModelWeights::load(const std::string& target_dir,
 
         // Load optional native Qwen4-VL Vision Encoder (333 BF16 tensors = 851.8 MiB, 100% lossless BF16!)
         const char* vis_env = std::getenv("PICO_ENABLE_VISION");
-        const bool vis_allow = enable_vision && !(vis_env && std::strcmp(vis_env, "0") == 0);
+        const bool vis_allow = (layer_begin == 0) && enable_vision && !(vis_env && std::strcmp(vis_env, "0") == 0);
         if (vis_allow && repo.find("model.visual.patch_embed.proj.weight") != nullptr) {
             const size_t vram_before_vis = vram_bytes_;
             fprintf(stderr, "[pico-qwen4] Loading native Qwen4-VL Vision Encoder (27L ViT + 2x2 Merger, BF16)...\n");
@@ -679,7 +694,7 @@ bool ModelWeights::load(const std::string& target_dir,
             if (!lora_repo.open(lora_dir, err)) { cleanup(); return false; }
 
             ablate_layers_loaded = 0;
-            for (int l = 0; l < kLayers; ++l) {
+            for (int l = layer_begin; l < layer_end; ++l) {
                 std::string pfx = "base_model.model.model.language_model.layers." + std::to_string(l) + ".";
                 const TensorEntry* t_sh = lora_repo.find(pfx + "mlp.shared_expert.down_proj.lora_B.weight");
                 if (!t_sh) {

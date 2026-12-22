@@ -7,7 +7,28 @@
   <a href="https://github.com/tu95/pico-thor/releases">Releases (`v0.11.0`)</a>
 </p>
 
-# pico-thor
+# pico-thor (`feat/qwen3.8-flash-next-pp2` 双卡 Thor `PP=2` 实验分支)
+
+> **分支说明**：本分支在 `pico-thor` 纯 CUDA C++20 / PTX (`sm_110a`) 运行时之上，原生适配 **`nv-community/Qwen3.8-Flash-Next-NVFP4`**（`132.74 GB`，48 层 = `12 × (3 GDN + 1 QSA)`，`512E top-10` MoE + `53.72 GB` Layer-1 PLE n-gram 表）与 **`incoai/Qwen3.8-Flash-Next-DFlash2`**（`1.21 GB` 原生 BF16 5 层双向草稿模型，`block_size=8, taps=[5,15,25,35,45]`）跨两台 64 GiB **NVIDIA DRIVE Thor / Jetson Thor** 的 `PP=2` 流水线并行（`2×131,072` 上下文，**100% 原生零损精度**：路由专家原生 NVFP4，稠密投影/GQA-12 QSA/GDN/HC4/共享专家/KV 缓存 100% 原生 BF16/FP32，Layer-1 PLE 原生 FP8×BF16_scale，主模型 100% 零损树投机校验）。单卡/双卡日常主力部署仍推荐使用 `main` 分支的 `Qwen4-35B-A3B-NVFP4` 或 `Muse-Glimmer-1.5-30B-NVFP4`。
+>
+> **编译与双机 `PP=2` 启动**：
+> ```bash
+> # 编译 build/pico-qwen38（或 make qwen38 -j8）
+> python3 build_thor.py -j 8 -o build/pico-qwen38
+> build/pico-qwen38 --test-kernels   # 79/79 sm_110a 内核零损自检
+>
+> # Stage A (Node 1: layers [0..24) + 53.72 GB Layer-1 PLE, 监听 :39680)
+> PICO_MODEL_DIR=/path/to/qwen38-stage-a ./serve-qwen38-stage-a.sh
+>
+> # Stage B (Node 2: layers [24..48) + lm_head + DFlash2, 暴露 OpenAI + Anthropic :8000)
+> PICO_PP_HOST=<stage-a-ip> PICO_MODEL_DIR=/path/to/qwen38-stage-b \
+>   PICO_DFLASH2_DIR=/path/to/Qwen3.8-Flash-Next-DFlash2 ./serve-qwen38-stage-b.sh
+> ```
+>
+> **双卡 Thor (`2.5GbE PP=2`, `2×131K` 100% BF16 Dense/KV) Wave 1–4 零损实测**：
+> - **Prefill（`cached=0` 零 KV 复用）**：`8K` **`2,919.3 tok/s`** · `16K` **`3,059.4 tok/s`** · 真实多文件代码库 `23.3K` 纯冷 UFS 闪存 **`1,864.2 tok/s`** -> `3.5 GiB` 两路组相联 + `4 KiB` 同页回填 + 异步重叠后 **`2,964.5 tok/s`**。
+> - **Prefix Cache 命中 TTFT**：多轮 ChatML（自动剥离历史 `<think>` 仍命中 `99.7%+` pre-`<think>` 检查点）`13.8K` **`158.3 ms`** · `26.8K` **`292.4 ms`**。
+> - **Decode（`Tree-DFlash2 + SAM`, `temp=0`，单步 `15.6 GiB` 访存约 `70–79 ms/step`，`20K→87.6K` 零衰减）**：`short_cpp` **`100.1 tok/s`** (`AL 5.75`) · `8K summary` **`74.9 tok/s`** (`AL 6.00`) · `math_think` **`73.4 tok/s`** (`AL 5.57`) · `code_cpp` **`68.2 tok/s`** · 2 并发槽聚合 **`95.6 tok/s`**。
 
 面向 **NVIDIA DRIVE Thor / Jetson Thor**（Blackwell `sm_110a`，64 GiB 统一内存）从零手写的纯 CUDA C++20 / PTX 双引擎单二进制推理与生产级 HTTP 服务。**零 PyTorch、零 Python 运行时依赖、免刷机免装系统驱动**，直接加载原始 Hugging Face Safetensors，在同一仓库内原生提供两套旗舰大模型跑法：
 

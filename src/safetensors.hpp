@@ -71,6 +71,7 @@ private:
 // consumes ~0 host page cache and 0 GPU VRAM!
 class PleDiskReader {
 public:
+    static constexpr size_t kRowDim = 160; // Qwen3.8-Flash-Next PLE: 16 heads x 160 = 2560
     PleDiskReader() = default;
     ~PleDiskReader();
     PleDiskReader(const PleDiskReader&) = delete;
@@ -144,8 +145,8 @@ private:
     };
 
     bool cache_has(int64_t global_row) const;
-    bool cache_probe(int64_t global_row, uint8_t out_fp8[128]) const;
-    void cache_insert(int64_t global_row, const uint8_t fp8[128], bool is_demand) const;
+    bool cache_probe(int64_t global_row, uint8_t out_fp8[kRowDim]) const;
+    void cache_insert(int64_t global_row, const uint8_t fp8[kRowDim], bool is_demand) const;
     void backfill_page_to_cache(int64_t shard_id, uint64_t aligned_off, size_t valid_len,
                                 const uint8_t* bounce, int64_t demand_row) const;
     void run_io_parallel(int n_tasks, int max_threads, const std::function<void()>& worker_fn) const;
@@ -159,7 +160,7 @@ private:
     int64_t multipliers_[3] = {0, 0, 0};
     int64_t head_vocab_sizes_[16] = {};
     int64_t head_offsets_[16] = {};
-    int64_t shard_rows_ = 1250028;
+    int64_t shard_rows_ = 2500012;
     int32_t eos_token_id_ = 248044;
     float weight_scale_ = 1.0f;
     uint16_t fp8_to_bf16_lut_[256] = {};

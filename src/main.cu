@@ -27,13 +27,16 @@ namespace {
 void print_usage(const char* prog) {
     fprintf(stderr,
         "Usage: %s --model DIR [options]\n"
-        "  --model DIR            Raw HF Qwen4-35B-A3B-NVFP4 safetensors directory\n"
-        "  --dflash2 DIR          Raw HF Qwen4-35B-A3B-Dflash2 directory (optional)\n"
+        "  --model DIR            Raw HF Qwen3.8-Flash-Next-NVFP4 safetensors directory\n"
+        "  --dflash2 DIR          Raw HF Qwen3.8-Flash-Next-DFlash2 directory (optional)\n"
         "  --lora DIR             Optional abliteration LoRA adapter dir or safetensors file\n"
         "  --no-dflash            Disable DFlash2 speculative decoding\n"
         "  --no-vision            Skip loading model.visual.* ViT weights (pure text mode)\n"
         "  --dense-dtype bf16|fp8 Dense projection dtype in VRAM (default: bf16)\n"
-        "  --kv-dtype fp8|bf16    QSA KV cache dtype (default: fp8)\n"
+        "  --kv-dtype bf16|fp8    QSA KV cache dtype (default: bf16)\n"
+        "  --stage single|a|b     Dual-Thor PP=2 stage role: single (0..47), a (0..23 worker), b (24..47 master)\n"
+        "  --pp-host ADDR         PP=2 Stage A IPv4 address (bind on --stage a, connect on --stage b; default: 127.0.0.1)\n"
+        "  --pp-port N            PP=2 TCP port (default: 39680)\n"
         "  --max-slots N          Max concurrent slots 1..8 (default: 4)\n"
         "  --max-context N        Max context per slot (default: 262144)\n"
         "  --kv-ram-cache-gb F    Optional L2 compact GPU-RAM prefix cache in GiB, 0=off (default: 0)\n"
@@ -52,7 +55,7 @@ void print_usage(const char* prog) {
         "  --serve-http           Run built-in pure C++20 HTTP/SSE API server & Web UI (zero Python)\n"
         "  --host ADDR            HTTP bind host (default: 0.0.0.0)\n"
         "  --port N               HTTP bind port (default: 8000)\n"
-        "  --alias NAME           Served model alias (default: qwen4-35b-a3b)\n"
+        "  --alias NAME           Served model alias (default: qwen3.8-flash-next)\n"
         "  --web-dir DIR          Web UI assets directory (default: web)\n"
         "  --api-key KEY          Optional API key (Authorization: Bearer / x-api-key)\n",
         prog);
@@ -583,7 +586,7 @@ int main(int argc, char** argv) {
     bool serve_http   = false;
     std::string http_host = "0.0.0.0";
     int http_port     = 8000;
-    std::string http_alias = "qwen4-35b-a3b";
+    std::string http_alias = "qwen3.8-flash-next";
     std::string http_web_dir = "web";
     std::string http_api_key;
 
@@ -603,8 +606,19 @@ int main(int argc, char** argv) {
             cfg.dense_dtype = (v == "fp8") ? pico::DenseDType::FP8 : pico::DenseDType::BF16;
         } else if (a == "--kv-dtype") {
             std::string v = need("--kv-dtype");
-            cfg.kv_dtype = (v == "bf16") ? pico::KvDType::BF16 : pico::KvDType::FP8;
-        }
+            cfg.kv_dtype = (v == "fp8") ? pico::KvDType::FP8 : pico::KvDType::BF16;
+        } else if (a == "--stage") {
+            std::string v = need("--stage");
+            if (v == "a" || v == "A" || v == "stage_a") {
+                cfg.pp_role = pico::PpRole::STAGE_A;
+                if (cfg.pp_host == "127.0.0.1") cfg.pp_host = "0.0.0.0";
+            } else if (v == "b" || v == "B" || v == "stage_b") {
+                cfg.pp_role = pico::PpRole::STAGE_B;
+            } else {
+                cfg.pp_role = pico::PpRole::SINGLE;
+            }
+        } else if (a == "--pp-host")    cfg.pp_host = need("--pp-host");
+        else if (a == "--pp-port")      cfg.pp_port = std::stoi(need("--pp-port"));
         else if (a == "--max-slots")    cfg.max_slots = std::stoi(need("--max-slots"));
         else if (a == "--max-context")  cfg.max_context = std::stoi(need("--max-context"));
         else if (a == "--kv-ram-cache-gb")   cfg.kv_ram_cache_gb = std::stod(need("--kv-ram-cache-gb"));
@@ -645,8 +659,13 @@ int main(int argc, char** argv) {
 
     std::string err;
     if (!eng.init(cfg, err)) {
-        fprintf(stderr, "[pico-qwen4] init failed: %s\n", err.c_str());
+        fprintf(stderr, "[pico-qwen38] init failed: %s\n", err.c_str());
         return 1;
+    }
+
+    if (cfg.pp_role == pico::PpRole::STAGE_A) {
+        ::signal(SIGPIPE, SIG_IGN);
+        return eng.run_stage_a_worker();
     }
 
     if (!prompt_file.empty()) {

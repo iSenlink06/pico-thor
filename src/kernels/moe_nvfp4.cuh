@@ -1,5 +1,5 @@
 #pragma once
-// Sparse MoE (256 NVFP4 experts top-8 + BF16/FP8 Shared Expert) kernels for Thor sm_110a.
+// Sparse MoE (kExperts NVFP4 experts top-kTopK + BF16/FP8 Shared Expert) kernels for Thor sm_110a.
 
 #include "../common.cuh"
 #include "../weights.cuh"
@@ -7,28 +7,28 @@
 namespace pico {
 
 struct MoeWorkspace {
-    float*         router_logits  = nullptr; // [max_T, 256]
-    int32_t*       topk_ids       = nullptr; // [max_T, 8]
-    float*         topk_weights   = nullptr; // [max_T, 8]
-    int32_t*       exp_cnt        = nullptr; // [256]
-    int32_t*       exp_off        = nullptr; // [257]
-    int32_t*       exp_cur        = nullptr; // [256]
-    int32_t*       active_exp     = nullptr; // [256] compacted active expert IDs
-    int32_t*       num_active     = nullptr; // [1]   number of active experts
-    int32_t*       sorted_tok     = nullptr; // [max_T * 8]
-    float*         sorted_w       = nullptr; // [max_T * 8]
-    int32_t*       pair_to_sorted = nullptr; // [max_T * 8] inverse map for zero-atomic gather combine!
-    int32_t*       d_act_off      = nullptr; // [256] 16-padded activation row offsets for tcgen05 NVFP4
-    int32_t*       d_sf_off       = nullptr; // [256] 128-padded scale-row offsets for tcgen05 NVFP4
-    int32_t*       d_row_to_er    = nullptr; // [max_T * 8 + 256 * 16] compact (e<<16)|r map -> ZERO empty blocks!
-    int32_t*       h_meta_pinned  = nullptr; // [768] pinned host: [0..255]=exp_cnt, [256..511]=act_off, [512..767]=sf_off
-    int32_t*       h_row_to_er    = nullptr; // [max_T * 8 + 256 * 16] pinned host compact row map!
-    __nv_bfloat16* inter          = nullptr; // [max_T * 8, 512] (BF16 or FP16 depending on path)
-    __half*        x_f16          = nullptr; // [64, 2048] pre-converted clamped FP16 input for zero-SMEM MMA
-    float*         out_f32        = nullptr; // [max_T, 2048]
-    __nv_bfloat16* sh_gate        = nullptr; // [max_T, 512]
-    __nv_bfloat16* sh_up          = nullptr; // [max_T, 512]
-    __nv_bfloat16* sh_down        = nullptr; // [max_T, 2048]
+    float*         router_logits  = nullptr; // [max_T, kExperts]
+    int32_t*       topk_ids       = nullptr; // [max_T, kTopK]
+    float*         topk_weights   = nullptr; // [max_T, kTopK]
+    int32_t*       exp_cnt        = nullptr; // [kExperts]
+    int32_t*       exp_off        = nullptr; // [kExperts + 1]
+    int32_t*       exp_cur        = nullptr; // [kExperts]
+    int32_t*       active_exp     = nullptr; // [kExperts] compacted active expert IDs
+    int32_t*       num_active     = nullptr; // [1]        number of active experts
+    int32_t*       sorted_tok     = nullptr; // [max_T * kTopK]
+    float*         sorted_w       = nullptr; // [max_T * kTopK]
+    int32_t*       pair_to_sorted = nullptr; // [max_T * kTopK] inverse map for zero-atomic gather combine!
+    int32_t*       d_act_off      = nullptr; // [kExperts] 16-padded activation row offsets for tcgen05 NVFP4
+    int32_t*       d_sf_off       = nullptr; // [kExperts] 128-padded scale-row offsets for tcgen05 NVFP4
+    int32_t*       d_row_to_er    = nullptr; // [max_T * kTopK + kExperts * 16] compact (e<<16)|r map
+    int32_t*       h_meta_pinned  = nullptr; // [3 * kExperts] pinned host: exp_cnt, act_off, sf_off
+    int32_t*       h_row_to_er    = nullptr; // [max_T * kTopK + kExperts * 16] pinned host compact row map!
+    __nv_bfloat16* inter          = nullptr; // [max_T * kTopK, kMoeFF] (BF16 or FP16 depending on path)
+    __half*        x_f16          = nullptr; // [64, kHidden] pre-converted clamped FP16 input for zero-SMEM MMA
+    float*         out_f32        = nullptr; // [max_T * kTopK, kHidden]
+    __nv_bfloat16* sh_gate        = nullptr; // [max_T, kSharedFF]
+    __nv_bfloat16* sh_up          = nullptr; // [max_T, kSharedFF]
+    __nv_bfloat16* sh_down        = nullptr; // [max_T, kHidden]
     float*         sh_gate_s      = nullptr; // [max_T]
 };
 

@@ -186,7 +186,12 @@ public:
               const std::string& lora_dir,
               DenseDType dense_dtype,
               std::string& err,
-              bool enable_vision = true);
+              bool enable_vision = true,
+              int layer_begin = 0,
+              int layer_end = kLayers);
+
+    int layer_begin = 0;
+    int layer_end   = kLayers;
 
     __nv_bfloat16* embed_tokens = nullptr; // [248320, 2048] BF16
     DenseMat lm_head;                      // [248320, 2048] BF16 or FP8

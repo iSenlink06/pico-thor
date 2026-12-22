@@ -48,6 +48,7 @@ size_t build_checkpoint_segments(const SlotState& slot,
         add(ck->ple_conv.ptr, slot.ple_conv.bytes);
         uint8_t* tail_base = ck->qsa_idx_tail.as<uint8_t>();
         for (int qi = 0; qi < kQsaLayers; ++qi) {
+            if (slot.qsa_cache[qi].idx_k_tail == nullptr) continue;
             add(tail_base + (size_t)qi * tail_bytes, tail_bytes);
         }
         if (include_df_ring) {
@@ -59,6 +60,7 @@ size_t build_checkpoint_segments(const SlotState& slot,
         add(slot.gdn_conv.ptr, slot.gdn_conv.bytes);
         add(slot.ple_conv.ptr, slot.ple_conv.bytes);
         for (int qi = 0; qi < kQsaLayers; ++qi) {
+            if (slot.qsa_cache[qi].idx_k_tail == nullptr) continue;
             add(slot.qsa_cache[qi].idx_k_tail, tail_bytes);
         }
         if (include_df_ring) {
@@ -70,6 +72,7 @@ size_t build_checkpoint_segments(const SlotState& slot,
     const int n_comp = pos >> 2;
     for (int qi = 0; qi < kQsaLayers; ++qi) {
         const QsaLayerCache& qc = slot.qsa_cache[qi];
+        if (qc.k_bf16 == nullptr && qc.k_fp8 == nullptr) continue;
         if (kv_dtype == KvDType::FP8) {
             const size_t kv_bytes = (size_t)pos * kQsaKVDim;
             const size_t sc_bytes = (size_t)pos * kQsaKVHeads * sizeof(__half);

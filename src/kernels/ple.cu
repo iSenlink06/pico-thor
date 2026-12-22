@@ -26,10 +26,11 @@ __global__ void k_ple_gate_and_norm(const __nv_bfloat16* __restrict__ K_raw,    
     const __nv_bfloat16* wq = w_q   + (size_t)s   * kHidden;
     const __nv_bfloat16* wc = w_c   + (size_t)s   * kHidden;
 
-    float kv[8], qv[8];
+    constexpr int kItems = kHidden / 256; // 10 for H=2560
+    float kv[kItems], qv[kItems];
     float ssk = 0.0f, ssq = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < kItems; ++i) {
         int d = threadIdx.x + i * 256;
         kv[i] = bf16_to_f32(rk[d]);
         qv[i] = bf16_to_f32(rq[d]);
@@ -59,7 +60,7 @@ __global__ void k_ple_gate_and_norm(const __nv_bfloat16* __restrict__ K_raw,    
 
     float dot = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < kItems; ++i) {
         int d = threadIdx.x + i * 256;
         float kn = kv[i] * inv_k * (1.0f + bf16_to_f32(__ldg(wk + d)));
         float qn = qv[i] * inv_q * (1.0f + bf16_to_f32(__ldg(wq + d)));
@@ -72,7 +73,7 @@ __global__ void k_ple_gate_and_norm(const __nv_bfloat16* __restrict__ K_raw,    
         float vd = (lane < 8) ? sm_dot[lane] : 0.0f;
         vd = warp_reduce_sum(vd);
         if (lane == 0) {
-            float g = vd * (1.0f / 45.254833995939045f); // 1 / sqrt(2048)
+            float g = vd * (1.0f / 50.59644256269407f); // 1 / sqrt(2560)
             float sg = (g > 0.0f) ? 1.0f : ((g < 0.0f) ? -1.0f : 0.0f);
             g = sqrtf(fmaxf(fabsf(g), 1e-6f)) * sg;
             sm_dot[0] = sigmoid_f32(g);
@@ -81,11 +82,11 @@ __global__ void k_ple_gate_and_norm(const __nv_bfloat16* __restrict__ K_raw,    
     __syncthreads();
     const float gate_sig = sm_dot[0];
 
-    float gv[8];
+    float gv[kItems];
     float ssg = 0.0f;
     __nv_bfloat16* rg = gated_out + (size_t)row * kHidden;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < kItems; ++i) {
         int d = threadIdx.x + i * 256;
         float v = gate_sig * bf16_to_f32(rv[d]);
         gv[i] = v;
@@ -105,7 +106,7 @@ __global__ void k_ple_gate_and_norm(const __nv_bfloat16* __restrict__ K_raw,    
 
     __nv_bfloat16* rgn = gated_norm_out + (size_t)row * kHidden;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < kItems; ++i) {
         int d = threadIdx.x + i * 256;
         float gn = gv[i] * inv_g * (1.0f + bf16_to_f32(__ldg(wc + d)));
         rgn[d] = f32_to_bf16(gn);
@@ -115,26 +116,27 @@ __global__ void k_ple_gate_and_norm(const __nv_bfloat16* __restrict__ K_raw,    
 // Wave-5F: 256-bit v8 PLE gate+norm (1 CTA/token, 128 thr x 16 BF16 = 2048 exact, 0 spills)!
 // Eliminates 64 MiB scratch_gated DRAM write by storing only float gate_sig[T, 4] (64 KiB) in scratch_gated!
 // Also loads V[t] ONCE into registers across all 4 streams (4x fewer V reads)!
-__global__ void __launch_bounds__(128, 6)
-k_ple_gate_and_norm_v8(const __nv_bfloat16* __restrict__ K_raw,     // [T, 4, 2048]
-                       const __nv_bfloat16* __restrict__ V,         // [T, 2048]
-                       const __nv_bfloat16* __restrict__ hyper,     // [T, 4, 2048]
-                       const __nv_bfloat16* __restrict__ w_k,       // [4, 2048]
-                       const __nv_bfloat16* __restrict__ w_q,       // [4, 2048]
-                       const __nv_bfloat16* __restrict__ w_c,       // [4, 2048]
+__global__ void __launch_bounds__(160, 5)
+k_ple_gate_and_norm_v8(const __nv_bfloat16* __restrict__ K_raw,     // [T, 4, 2560]
+                       const __nv_bfloat16* __restrict__ V,         // [T, 2560]
+                       const __nv_bfloat16* __restrict__ hyper,     // [T, 4, 2560]
+                       const __nv_bfloat16* __restrict__ w_k,       // [4, 2560]
+                       const __nv_bfloat16* __restrict__ w_q,       // [4, 2560]
+                       const __nv_bfloat16* __restrict__ w_c,       // [4, 2560]
                        float* __restrict__ gate_sig_out,            // [T, 4] (aliased in scratch_gated)
-                       __nv_bfloat16* __restrict__ gated_norm_out)  // [T, 4, 2048]
+                       __nv_bfloat16* __restrict__ gated_norm_out)  // [T, 4, 2560]
 {
+    constexpr int kWarps = kHidden / (32 * 16); // 5 warps (160 threads x 16 BF16 = 2560 exact!)
     const int t    = blockIdx.x;
-    const int tx   = threadIdx.x; // 0..127 -> 16 BF16 = 32B
+    const int tx   = threadIdx.x; // 0..159 -> 16 BF16 = 32B
     const int d0   = tx * 16;
     const int lane = tx & 31;
-    const int wid  = tx >> 5;     // 0..3
+    const int wid  = tx >> 5;     // 0..4
 
     uint32_t vv[8];
     ld_v8_u32(V + (size_t)t * kHidden + d0, vv);
 
-    __shared__ float sm_k[4], sm_q[4], sm_dot[4], sm_gv[4];
+    __shared__ float sm_k[kWarps], sm_q[kWarps], sm_dot[kWarps], sm_gv[kWarps];
 
 #pragma unroll 1
     for (int s = 0; s < kHC; ++s) {
@@ -159,8 +161,8 @@ k_ple_gate_and_norm_v8(const __nv_bfloat16* __restrict__ K_raw,     // [T, 4, 20
         if (lane == 0) { sm_k[wid] = ssk; sm_q[wid] = ssq; }
         __syncthreads();
         if (wid == 0) {
-            float vk = warp_reduce_sum((lane < 4) ? sm_k[lane] : 0.0f);
-            float vq = warp_reduce_sum((lane < 4) ? sm_q[lane] : 0.0f);
+            float vk = warp_reduce_sum((lane < kWarps) ? sm_k[lane] : 0.0f);
+            float vq = warp_reduce_sum((lane < kWarps) ? sm_q[lane] : 0.0f);
             if (lane == 0) {
                 sm_k[0] = rsqrtf(vk / (float)kHidden + kRmsEps);
                 sm_q[0] = rsqrtf(vq / (float)kHidden + kRmsEps);
@@ -192,9 +194,9 @@ k_ple_gate_and_norm_v8(const __nv_bfloat16* __restrict__ K_raw,     // [T, 4, 20
         if (lane == 0) sm_dot[wid] = dot;
         __syncthreads();
         if (wid == 0) {
-            float vd = warp_reduce_sum((lane < 4) ? sm_dot[lane] : 0.0f);
+            float vd = warp_reduce_sum((lane < kWarps) ? sm_dot[lane] : 0.0f);
             if (lane == 0) {
-                float g = vd * (1.0f / 45.254833995939045f);
+                float g = vd * (1.0f / 50.59644256269407f);
                 float sg = (g > 0.0f) ? 1.0f : ((g < 0.0f) ? -1.0f : 0.0f);
                 g = sqrtf(fmaxf(fabsf(g), 1e-6f)) * sg;
                 const float gs = sigmoid_f32(g);
@@ -221,7 +223,7 @@ k_ple_gate_and_norm_v8(const __nv_bfloat16* __restrict__ K_raw,     // [T, 4, 20
         if (lane == 0) sm_gv[wid] = ssg;
         __syncthreads();
         if (wid == 0) {
-            float vg = warp_reduce_sum((lane < 4) ? sm_gv[lane] : 0.0f);
+            float vg = warp_reduce_sum((lane < kWarps) ? sm_gv[lane] : 0.0f);
             if (lane == 0) sm_gv[0] = rsqrtf(vg / (float)kHidden + kRmsEps);
         }
         __syncthreads();
@@ -245,24 +247,24 @@ k_ple_gate_and_norm_v8(const __nv_bfloat16* __restrict__ K_raw,     // [T, 4, 20
 // Grid = (4, (T + 63) / 64), Block = 128 (16 BF16 = 32B/thread -> 2048 dims = 1 stream/CTA)!
 // Eliminates 4096-step serial loop + eliminates 64 MiB gated DRAM read (recomputes exact BF16 gate_sig * V)
 // + 3-phase modulo-3 register sliding window (loads each gated_normed row ONCE!). 0 spills, 0 SMEM, 0 barriers!
-__global__ void __launch_bounds__(128, 6)
+__global__ void __launch_bounds__(160, 5)
 k_ple_dilated_conv_add_v8(const float* __restrict__ gate_sig_in,        // [T, 4]
-                          const __nv_bfloat16* __restrict__ V,          // [T, 2048]
-                          const __nv_bfloat16* __restrict__ gated_normed, // [T, 8192]
-                          const __nv_bfloat16* __restrict__ conv_w,     // [8192, 4]
-                          const __nv_bfloat16* __restrict__ conv_state, // [9, 8192]
-                          __nv_bfloat16* __restrict__ hyper,            // [T, 8192]
+                          const __nv_bfloat16* __restrict__ V,          // [T, 2560]
+                          const __nv_bfloat16* __restrict__ gated_normed, // [T, 10240]
+                          const __nv_bfloat16* __restrict__ conv_w,     // [10240, 4]
+                          const __nv_bfloat16* __restrict__ conv_state, // [9, 10240]
+                          __nv_bfloat16* __restrict__ hyper,            // [T, 10240]
                           int T)
 {
+    constexpr int kThr = kHidden / 16; // 160 threads
     const int s     = blockIdx.x; // 0..3
     const int t0    = blockIdx.y * 64;
     const int t_end = (t0 + 64 < T) ? (t0 + 64) : T;
-    const int tx    = threadIdx.x; // 0..127
+    const int tx    = threadIdx.x; // 0..159
     const int d0    = tx * 16;
     const int ch0   = s * kHidden + d0;
 
-    // 16 KiB bank-conflict-free SMEM for conv_w (32 u32/thread -> frees 32 regs -> 0 spills, 6 CTAs/SM!)
-    __shared__ uint32_t sm_wr[32][128];
+    __shared__ uint32_t sm_wr[32][kThr];
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
         uint32_t tmp[8];
@@ -492,10 +494,11 @@ __global__ void k_ple_gate_conv_commit_t1(const __nv_bfloat16* K_raw,          /
     const __nv_bfloat16* wq = w_q   + (size_t)s   * kHidden;
     const __nv_bfloat16* wc = w_c   + (size_t)s   * kHidden;
 
-    float kv[8], qv[8];
+    constexpr int kItems = kHidden / 256; // 10 for H=2560
+    float kv[kItems], qv[kItems];
     float ssk = 0.0f, ssq = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < kItems; ++i) {
         int d = threadIdx.x + i * 256;
         kv[i] = bf16_to_f32(rk[d]);
         qv[i] = bf16_to_f32(rq[d]);
@@ -522,7 +525,7 @@ __global__ void k_ple_gate_conv_commit_t1(const __nv_bfloat16* K_raw,          /
 
     float dot = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < kItems; ++i) {
         int d = threadIdx.x + i * 256;
         float kn = kv[i] * inv_k * (1.0f + bf16_to_f32(__ldg(wk + d)));
         float qn = qv[i] * inv_q * (1.0f + bf16_to_f32(__ldg(wq + d)));
@@ -534,7 +537,7 @@ __global__ void k_ple_gate_conv_commit_t1(const __nv_bfloat16* K_raw,          /
     if (wid == 0) {
         float vd = warp_reduce_sum((lane < 8) ? sm_dot[lane] : 0.0f);
         if (lane == 0) {
-            float g = vd * (1.0f / 45.254833995939045f);
+            float g = vd * (1.0f / 50.59644256269407f);
             float sg = (g > 0.0f) ? 1.0f : ((g < 0.0f) ? -1.0f : 0.0f);
             g = sqrtf(fmaxf(fabsf(g), 1e-6f)) * sg;
             sm_dot[0] = sigmoid_f32(g);
@@ -543,10 +546,10 @@ __global__ void k_ple_gate_conv_commit_t1(const __nv_bfloat16* K_raw,          /
     __syncthreads();
     const float gate_sig = sm_dot[0];
 
-    float gv[8];
+    float gv[kItems];
     float ssg = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < kItems; ++i) {
         int d = threadIdx.x + i * 256;
         float v = gate_sig * bf16_to_f32(rv[d]);
         gv[i] = v;
@@ -563,7 +566,7 @@ __global__ void k_ple_gate_conv_commit_t1(const __nv_bfloat16* K_raw,          /
     const float inv_g = sm_gv[0];
 
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < kItems; ++i) {
         const int d  = threadIdx.x + i * 256;
         const int ch = s * kHidden + d;
         const __nv_bfloat16 g_bf  = f32_to_bf16(gv[i]);
@@ -637,11 +640,11 @@ void ple_forward(cublasHandle_t cublas,
     }();
     if (ple_v8 && T >= 64) {
         float* gate_sig_buf = reinterpret_cast<float*>(scratch_gated);
-        k_ple_gate_and_norm_v8<<<T, 128, 0, stream>>>(
+        k_ple_gate_and_norm_v8<<<T, kHidden / 16, 0, stream>>>(
             scratch_key, scratch_val, hyper,
             ple.norm_key, ple.norm_query, ple.norm_conv,
             gate_sig_buf, gated_normed_out);
-        k_ple_dilated_conv_add_v8<<<dim3(kHC, (T + 63) / 64), 128, 0, stream>>>(
+        k_ple_dilated_conv_add_v8<<<dim3(kHC, (T + 63) / 64), kHidden / 16, 0, stream>>>(
             gate_sig_buf, scratch_val, gated_normed_out, ple.conv1d, conv_state, hyper, T);
     } else {
         k_ple_gate_and_norm<<<T * kHC, 256, 0, stream>>>(
@@ -838,10 +841,10 @@ void ple_forward_varlen(cublasHandle_t cublas,
                 ple.conv1d, pf.conv_state, nullptr, nullptr);
         } else if (ple_v8 && pf.len >= 64) {
             float* gate_sig_buf = reinterpret_cast<float*>(scratch_gated);
-            k_ple_gate_and_norm_v8<<<pf.len, 128, 0, stream>>>(
+            k_ple_gate_and_norm_v8<<<pf.len, kHidden / 16, 0, stream>>>(
                 sk, sv, hy, ple.norm_key, ple.norm_query, ple.norm_conv,
                 gate_sig_buf, gn);
-            k_ple_dilated_conv_add_v8<<<dim3(kHC, (pf.len + 63) / 64), 128, 0, stream>>>(
+            k_ple_dilated_conv_add_v8<<<dim3(kHC, (pf.len + 63) / 64), kHidden / 16, 0, stream>>>(
                 gate_sig_buf, sv, gn, ple.conv1d, pf.conv_state, hy, pf.len);
             ple_commit_state(pf.conv_state, gn, pf.len, stream);
         } else {

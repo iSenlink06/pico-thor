@@ -236,70 +236,126 @@ int32_t Qwen4Tokenizer::lookup_rank(const char* data, size_t len) const {
 void Qwen4Tokenizer::load(const std::string& model_dir) {
     const std::string tiktoken_path = model_dir + "/tiktoken.model";
     std::ifstream in(tiktoken_path, std::ios::binary);
-    if (!in) {
-        throw std::runtime_error("failed to open " + tiktoken_path);
-    }
+    if (in) {
+        // Read whole file into memory for fast parsing (~4 MB)
+        in.seekg(0, std::ios::end);
+        const std::streamoff fsize = in.tellg();
+        in.seekg(0, std::ios::beg);
+        std::string raw(static_cast<size_t>(fsize), '\0');
+        if (fsize > 0) {
+            in.read(raw.data(), fsize);
+        }
 
-    // Read whole file into memory for fast parsing (~4 MB)
-    in.seekg(0, std::ios::end);
-    const std::streamoff fsize = in.tellg();
-    in.seekg(0, std::ios::beg);
-    std::string raw(static_cast<size_t>(fsize), '\0');
-    if (fsize > 0) {
-        in.read(raw.data(), fsize);
-    }
+        size_t line_est = 0;
+        for (char c : raw) {
+            if (c == '\n') ++line_est;
+        }
+        size_t cap = 1;
+        while (cap < (line_est + 1024) * 2) cap <<= 1;
 
-    // Count lines to size hash table cleanly
-    size_t line_est = 0;
-    for (char c : raw) {
-        if (c == '\n') ++line_est;
-    }
-    size_t cap = 1;
-    while (cap < (line_est + 1024) * 2) cap <<= 1;
+        arena_.clear();
+        arena_.reserve(raw.size());
+        table_.assign(cap, HashEntry{});
+        table_mask_ = cap - 1;
+        num_merges_ = 0;
+        id_to_slice_.clear();
+        id_to_slice_.reserve(line_est + 512);
+        is_special_.clear();
 
-    arena_.clear();
-    arena_.reserve(raw.size());
-    table_.assign(cap, HashEntry{});
-    table_mask_ = cap - 1;
-    num_merges_ = 0;
-    id_to_slice_.clear();
-    id_to_slice_.reserve(line_est + 512);
-    is_special_.clear();
-
-    std::string decoded;
-    size_t pos = 0;
-    const size_t n = raw.size();
-    while (pos < n) {
-        size_t eol = raw.find('\n', pos);
-        if (eol == std::string::npos) eol = n;
-        size_t line_end = eol;
-        if (line_end > pos && raw[line_end - 1] == '\r') --line_end;
-        if (line_end > pos) {
-            size_t sp = raw.find(' ', pos);
-            if (sp != std::string::npos && sp < line_end) {
-                std::string_view b64(raw.data() + pos, sp - pos);
-                std::string_view rstr(raw.data() + sp + 1, line_end - sp - 1);
-                if (!decode_base64_token(b64, decoded)) {
-                    throw std::runtime_error("invalid base64 in tiktoken.model");
-                }
-                int32_t rank = 0;
-                for (char ch : rstr) {
-                    if (ch >= '0' && ch <= '9') {
-                        rank = rank * 10 + (ch - '0');
+        std::string decoded;
+        size_t pos = 0;
+        const size_t n = raw.size();
+        while (pos < n) {
+            size_t eol = raw.find('\n', pos);
+            if (eol == std::string::npos) eol = n;
+            size_t line_end = eol;
+            if (line_end > pos && raw[line_end - 1] == '\r') --line_end;
+            if (line_end > pos) {
+                size_t sp = raw.find(' ', pos);
+                if (sp != std::string::npos && sp < line_end) {
+                    std::string_view b64(raw.data() + pos, sp - pos);
+                    std::string_view rstr(raw.data() + sp + 1, line_end - sp - 1);
+                    if (!decode_base64_token(b64, decoded)) {
+                        throw std::runtime_error("invalid base64 in tiktoken.model");
                     }
+                    int32_t rank = 0;
+                    for (char ch : rstr) {
+                        if (ch >= '0' && ch <= '9') {
+                            rank = rank * 10 + (ch - '0');
+                        }
+                    }
+                    const uint32_t off = static_cast<uint32_t>(arena_.size());
+                    const uint32_t len = static_cast<uint32_t>(decoded.size());
+                    arena_.insert(arena_.end(), decoded.begin(), decoded.end());
+                    insert_rank(off, static_cast<uint16_t>(len), rank);
+                    if (static_cast<size_t>(rank) >= id_to_slice_.size()) {
+                        id_to_slice_.resize(static_cast<size_t>(rank) + 1);
+                    }
+                    id_to_slice_[static_cast<size_t>(rank)] = Slice{off, len};
+                    ++num_merges_;
                 }
-                const uint32_t off = static_cast<uint32_t>(arena_.size());
-                const uint32_t len = static_cast<uint32_t>(decoded.size());
-                arena_.insert(arena_.end(), decoded.begin(), decoded.end());
-                insert_rank(off, static_cast<uint16_t>(len), rank);
-                if (static_cast<size_t>(rank) >= id_to_slice_.size()) {
-                    id_to_slice_.resize(static_cast<size_t>(rank) + 1);
-                }
-                id_to_slice_[static_cast<size_t>(rank)] = Slice{off, len};
-                ++num_merges_;
+            }
+            pos = eol + 1;
+        }
+    } else {
+        // Fallback: load HuggingFace GPT-2 byte-level BPE vocab.json directly
+        const std::string vocab_path = model_dir + "/vocab.json";
+        std::ifstream vin(vocab_path);
+        if (!vin) {
+            throw std::runtime_error("failed to open " + tiktoken_path + " or " + vocab_path);
+        }
+        auto vj = nlohmann::json::parse(vin);
+        if (!vj.is_object()) {
+            throw std::runtime_error("invalid vocab.json object in " + vocab_path);
+        }
+        std::array<int16_t, 512> u2b{};
+        u2b.fill(-1);
+        auto mark = [&](int b) { u2b[static_cast<size_t>(b)] = static_cast<int16_t>(b); };
+        for (int b = '!'; b <= '~'; ++b) mark(b);
+        for (int b = 0xA1; b <= 0xAC; ++b) mark(b);
+        for (int b = 0xAE; b <= 0xFF; ++b) mark(b);
+        int extra = 0;
+        for (int b = 0; b < 256; ++b) {
+            if (u2b[static_cast<size_t>(b)] < 0) {
+                u2b[static_cast<size_t>(256 + extra)] = static_cast<int16_t>(b);
+                ++extra;
             }
         }
-        pos = eol + 1;
+        const size_t n_tok = vj.size();
+        size_t cap = 1;
+        while (cap < (n_tok + 1024) * 2) cap <<= 1;
+        arena_.clear();
+        arena_.reserve(n_tok * 6);
+        table_.assign(cap, HashEntry{});
+        table_mask_ = cap - 1;
+        num_merges_ = 0;
+        id_to_slice_.clear();
+        id_to_slice_.reserve(n_tok + 512);
+        is_special_.clear();
+
+        std::string decoded;
+        for (auto& [tok_str, rank_val] : vj.items()) {
+            int32_t rank = rank_val.get<int32_t>();
+            decoded.clear();
+            size_t p = 0;
+            while (p < tok_str.size()) {
+                uint32_t cp = 0;
+                p += decode_utf8(tok_str.data(), tok_str.size(), p, cp);
+                if (cp >= u2b.size() || u2b[cp] < 0) {
+                    throw std::runtime_error("unexpected codepoint in byte-level vocab.json");
+                }
+                decoded.push_back(static_cast<char>(static_cast<uint8_t>(u2b[cp])));
+            }
+            const uint32_t off = static_cast<uint32_t>(arena_.size());
+            const uint32_t len = static_cast<uint32_t>(decoded.size());
+            arena_.insert(arena_.end(), decoded.begin(), decoded.end());
+            insert_rank(off, static_cast<uint16_t>(len), rank);
+            if (static_cast<size_t>(rank) >= id_to_slice_.size()) {
+                id_to_slice_.resize(static_cast<size_t>(rank) + 1);
+            }
+            id_to_slice_[static_cast<size_t>(rank)] = Slice{off, len};
+            ++num_merges_;
+        }
     }
 
     // Load special tokens from tokenizer_config.json (fallback to canonical Qwen4 specials)

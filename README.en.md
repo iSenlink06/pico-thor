@@ -7,7 +7,27 @@
   <a href="https://github.com/tu95/pico-thor/releases">Releases (`v0.11.0`)</a>
 </p>
 
-# pico-thor
+# pico-thor (`feat/qwen3.8-flash-next-pp2` Dual-Thor `PP=2` Branch)
+
+> **Branch Note**: This branch adapts `pico-thor`'s pure CUDA C++20 / PTX (`sm_110a`) engine to run **`nv-community/Qwen3.8-Flash-Next-NVFP4`** (`132.74 GB`, 48 layers = `12 × (3 GDN + 1 QSA)`, `512E top-10` MoE + `53.72 GB` Layer-1 PLE n-gram table) paired with **`incoai/Qwen3.8-Flash-Next-DFlash2`** (`1.21 GB` native BF16 5-layer bidirectional drafter, `block_size=8, taps=[5,15,25,35,45]`) across two 64 GiB **NVIDIA DRIVE Thor / Jetson Thor** boards via `PP=2` pipeline parallelism (`2×131,072` context, **100% native zero-loss precision**: NVFP4 routed experts, 100% BF16/FP32 dense/QSA/GDN/HC4/shared-expert/KV cache, native FP8×BF16_scale Layer-1 PLE, 100% lossless target tree verification). For primary single/dual-Thor production deployments, see `Qwen4-35B-A3B-NVFP4` and `Muse-Glimmer-1.5-30B-NVFP4` on `main`.
+>
+> **Build & Dual-Thor `PP=2` Launch**:
+> ```bash
+> python3 build_thor.py -j 8 -o build/pico-qwen38   # or: make qwen38 -j8
+> build/pico-qwen38 --test-kernels                  # 79/79 sm_110a kernel tests PASS
+>
+> # Stage A (Node 1: layers [0..24) + 53.72 GB Layer-1 PLE, listens on :39680)
+> PICO_MODEL_DIR=/path/to/qwen38-stage-a ./serve-qwen38-stage-a.sh
+>
+> # Stage B (Node 2: layers [24..48) + lm_head + DFlash2, serves OpenAI + Anthropic HTTP on :8000)
+> PICO_PP_HOST=<stage-a-ip> PICO_MODEL_DIR=/path/to/qwen38-stage-b \
+>   PICO_DFLASH2_DIR=/path/to/Qwen3.8-Flash-Next-DFlash2 ./serve-qwen38-stage-b.sh
+> ```
+>
+> **Dual-Thor (`2.5GbE PP=2`, `2×131K` 100% BF16 Dense/KV) Wave 1–4 Zero-Loss Benchmarks**:
+> - **Prefill (`cached=0` cold KV)**: `8K` **`2,919.3 tok/s`** · `16K` **`3,059.4 tok/s`** · `23.3K` real multi-file codebase cold UFS flash **`1,864.2 tok/s`** -> **`2,964.5 tok/s`** with async Stage A PLE overlap + `3.5 GiB` 2-way `4 KiB` page-backfill cache.
+> - **Prefix-Cache Hit TTFT**: Multi-turn ChatML (`99.7%+` pre-`<think>` checkpoint hit even after `<think>` history stripping) `13.8K` **`158.3 ms`** · `26.8K` **`292.4 ms`**.
+> - **Decode (`Tree-DFlash2 + SAM`, `temp=0`, `15.6 GiB/step` ~ `70–79 ms/step`, flat from `20K` to `87.6K` ctx)**: `short_cpp` **`100.1 tok/s`** (`AL 5.75`) · `8K summary` **`74.9 tok/s`** (`AL 6.00`) · `math_think` **`73.4 tok/s`** (`AL 5.57`) · `code_cpp` **`68.2 tok/s`** · 2-slot agg **`95.6 tok/s`**.
 
 A scratch-built pure CUDA C++20 / PTX dual-engine single-binary inference runtime and production HTTP server for **NVIDIA DRIVE Thor / Jetson Thor** (Blackwell `sm_110a`, 64 GiB unified LPDDR5X). **Zero PyTorch, zero Python runtime dependencies, zero OS reflashing** — loads raw Hugging Face Safetensors directly to run two flagship model architectures side-by-side in one repository:
 

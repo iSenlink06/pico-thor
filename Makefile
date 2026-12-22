@@ -55,13 +55,15 @@ CPP_SRCS := \
 OBJS := $(patsubst $(SRC_DIR)/%.cu,$(BUILD_DIR)/%.o,$(CU_SRCS)) \
         $(patsubst $(SRC_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(CPP_SRCS))
 
-TARGET := $(BUILD_DIR)/pico-qwen4
+TARGET := $(BUILD_DIR)/pico-qwen38
 
-.PHONY: all clean dirs qwen4 muse muse-dirs test-loader test-antiloop test-spec-tree test-muse
+.PHONY: all clean dirs qwen38 qwen4 muse muse-dirs test-loader test-antiloop test-spec-tree test-muse
 
-all: qwen4 muse
+all: qwen38 muse
 
-qwen4: dirs $(TARGET)
+qwen38: dirs $(TARGET)
+
+qwen4: qwen38
 
 dirs:
 	@mkdir -p $(BUILD_DIR)/kernels $(BUILD_DIR)/http

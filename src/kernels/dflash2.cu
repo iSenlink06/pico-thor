@@ -7,9 +7,9 @@
 namespace pico {
 namespace {
 
-// Full 128-dim NeoX RoPE for DFlash2 (theta = 1e7, pairs (d, d+64) for d=0..63)
+// Full 128-dim NeoX RoPE for DFlash2 (theta = kDfRopeTheta = 1e4, pairs (d, d+64) for d=0..63)
 __device__ __forceinline__ void apply_rope128_pair(float& x0, float& x1, int pos, int d) {
-    float freq = powf(kRopeTheta, -(float)(2 * d) / (float)kDfHeadDim);
+    float freq = powf(kDfRopeTheta, -(float)(2 * d) / (float)kDfHeadDim);
     float ang  = (float)pos * freq;
     float s, c;
     __sincosf(ang, &s, &c);
@@ -281,13 +281,14 @@ __global__ void k_df_grouped_conv_add_norm_u4(const __nv_bfloat16* __restrict__ 
     *rp = rv;
 
     if (norm_w && norm_out) {
-        __shared__ float sm[8];
+        constexpr int kDfHiddenWarps = (kHidden >> 3) >> 5;
+        __shared__ float sm[kDfHiddenWarps];
         const int lane = tx & 31, wid = tx >> 5;
         ss = warp_reduce_sum(ss);
         if (lane == 0) sm[wid] = ss;
         __syncthreads();
         if (wid == 0) {
-            float v = warp_reduce_sum((lane < 8) ? sm[lane] : 0.0f);
+            float v = warp_reduce_sum((lane < kDfHiddenWarps) ? sm[lane] : 0.0f);
             if (lane == 0) sm[0] = rsqrtf(v / (float)kHidden + kRmsEps);
         }
         __syncthreads();
@@ -311,6 +312,15 @@ __global__ void k_df_grouped_conv_add_norm_u4(const __nv_bfloat16* __restrict__ 
 //    Block = 256 (8 warps = ALL 8 query tokens j=0..7 across ALL 8 Q heads of KV head kvh!)
 //    Reads k_ring/v_ring ONCE per KV head (8x LESS KV bandwidth!), 26.8 KiB static SMEM, 0 spills!
 // ============================================================================
+static inline bool df2_is_causal() {
+    static const bool c = []() {
+        const char* e = std::getenv("PICO_DF2_CAUSAL");
+        // incoai/Qwen3.8-Flash-Next-DFlash2 config.json has "is_causal": false (bidirectional draft block attention!)
+        return e ? (std::atoi(e) != 0) : false;
+    }();
+    return c;
+}
+
 __global__ void k_df_sliding_attn_mma_split1(const __nv_bfloat16* __restrict__ q_buf,    // [8, 16, 128]
                                              const __nv_bfloat16* __restrict__ k_buf,    // [8, 2, 128]
                                              const __nv_bfloat16* __restrict__ v_buf,    // [8, 2, 128]
@@ -319,7 +329,8 @@ __global__ void k_df_sliding_attn_mma_split1(const __nv_bfloat16* __restrict__ q
                                              float* __restrict__ split_o,                // [8*16, 14, 128]
                                              float* __restrict__ split_ml,               // [8*16, 14, 2]
                                              int pos_anchor,
-                                             const StepMeta* __restrict__ d_meta) {
+                                             const StepMeta* __restrict__ d_meta,
+                                             bool is_causal = false) {
     constexpr int kTile = 16;
     constexpr int kKS   = 136; // +8 pad -> 272B = 4 mod 32 banks -> ZERO 8-way bank conflicts!
     constexpr int kVtS  = 18;  // +2 pad -> 36B = 9 banks (gcd(9,32)=1 -> 0 read conflicts!)
@@ -339,33 +350,37 @@ __global__ void k_df_sliding_attn_mma_split1(const __nv_bfloat16* __restrict__ q
     const int i_end    = min(n_union, i_beg + chunk);
 
     if (i_beg >= i_end) {
-        if (lane < 8) {
-            const int jqh = wid * kDfQHeads + kvh * 8 + lane;
+        if (lane < kDfGqaRatio) {
+            const int jqh = wid * kDfQHeads + kvh * kDfGqaRatio + lane;
             split_ml[((size_t)jqh * kDfSplits + sp) * 2 + 0] = -FLT_MAX;
             split_ml[((size_t)jqh * kDfSplits + sp) * 2 + 1] = 0.0f;
         }
         return;
     }
 
-    __shared__ __half  sm_q[8][8][kKS];    // 17 KiB
+    __shared__ __half  sm_q[8][8][kKS];    // 17 KiB (q < kDfGqaRatio populated, q >= kDfGqaRatio zeroed)
     __shared__ __half  sm_k[kTile][kKS];   // 4.25 KiB
     __shared__ __half  sm_vt[128][kVtS];   // 4.5 KiB
     __shared__ __half  sm_p[8][8][kVtS];   // 2.25 KiB
     __shared__ uint8_t sm_mask[kTile];     // 16 B
 
     constexpr float kInvSqrt128 = 0.08838834764831845f;
-    // Load Q[8 tokens, 8 Q heads, 128 dims] = 4096 pairs -> 16 iters/thread
+    // Load Q[8 tokens, kDfGqaRatio Q heads (padded to 8), 128 dims] = 4096 pairs -> 16 iters/thread
     for (int idx = threadIdx.x; idx < 8 * 8 * 64; idx += 256) {
         int j  = idx >> 9;
         int q  = (idx >> 6) & 7;
         int d2 = (idx & 63) * 2;
-        int qh = kvh * 8 + q;
-        const __nv_bfloat162 q2 = *reinterpret_cast<const __nv_bfloat162*>(
-            q_buf + ((size_t)j * kDfQHeads + qh) * 128 + d2);
-        float2 qf = __bfloat1622float2(q2);
-        qf.x = fminf(fmaxf(qf.x * kInvSqrt128, -65000.0f), 65000.0f);
-        qf.y = fminf(fmaxf(qf.y * kInvSqrt128, -65000.0f), 65000.0f);
-        *reinterpret_cast<__half2*>(&sm_q[j][q][d2]) = __float22half2_rn(qf);
+        if (q < kDfGqaRatio) {
+            int qh = kvh * kDfGqaRatio + q;
+            const __nv_bfloat162 q2 = *reinterpret_cast<const __nv_bfloat162*>(
+                q_buf + ((size_t)j * kDfQHeads + qh) * 128 + d2);
+            float2 qf = __bfloat1622float2(q2);
+            qf.x = fminf(fmaxf(qf.x * kInvSqrt128, -65000.0f), 65000.0f);
+            qf.y = fminf(fmaxf(qf.y * kInvSqrt128, -65000.0f), 65000.0f);
+            *reinterpret_cast<__half2*>(&sm_q[j][q][d2]) = __float22half2_rn(qf);
+        } else {
+            *reinterpret_cast<uint32_t*>(&sm_q[j][q][d2]) = 0u;
+        }
     }
     __syncthreads();
 
@@ -404,7 +419,7 @@ __global__ void k_df_sliding_attn_mma_split1(const __nv_bfloat16* __restrict__ q
                 const int bj = i - ctx_len;
                 kp = k_buf + ((size_t)bj * kDfKVHeads + kvh) * 128;
                 vp = v_buf + ((size_t)bj * kDfKVHeads + kvh) * 128;
-                mask = (uint8_t)(0xFFu & ~((1u << bj) - 1u));
+                mask = is_causal ? (uint8_t)(0xFFu & ~((1u << bj) - 1u)) : 0xFFu;
             }
             if (c_u4 == 0) sm_mask[b_ld] = mask;
             uint4 kh = bf16x8_to_f16x8_clamped(__ldg(reinterpret_cast<const uint4*>(kp) + c_u4));
@@ -500,28 +515,30 @@ __global__ void k_df_sliding_attn_mma_split1(const __nv_bfloat16* __restrict__ q
         __syncthreads();
     }
 
-    const int jqh0 = wid * kDfQHeads + kvh * 8 + tid * 2 + 0;
-    const int jqh1 = jqh0 + 1;
-    float* so0 = split_o + ((size_t)jqh0 * kDfSplits + sp) * 128;
-    float* so1 = split_o + ((size_t)jqh1 * kDfSplits + sp) * 128;
+    if (tid * 2 < kDfGqaRatio) {
+        const int jqh0 = wid * kDfQHeads + kvh * kDfGqaRatio + tid * 2 + 0;
+        const int jqh1 = jqh0 + 1;
+        float* so0 = split_o + ((size_t)jqh0 * kDfSplits + sp) * 128;
+        float* so1 = split_o + ((size_t)jqh1 * kDfSplits + sp) * 128;
 #pragma unroll
-    for (int dv_t = 0; dv_t < 8; ++dv_t) {
-        const int dv0 = dv_t * 16 + gid;
-        const int dv1 = dv0 + 8;
-        so0[dv0] = acc[dv_t][0];
-        so1[dv0] = acc[dv_t][1];
-        so0[dv1] = acc[dv_t][2];
-        so1[dv1] = acc[dv_t][3];
-    }
-    if (gid == 0) {
-        split_ml[((size_t)jqh0 * kDfSplits + sp) * 2 + 0] = m0;
-        split_ml[((size_t)jqh0 * kDfSplits + sp) * 2 + 1] = l0;
-        split_ml[((size_t)jqh1 * kDfSplits + sp) * 2 + 0] = m1;
-        split_ml[((size_t)jqh1 * kDfSplits + sp) * 2 + 1] = l1;
+        for (int dv_t = 0; dv_t < 8; ++dv_t) {
+            const int dv0 = dv_t * 16 + gid;
+            const int dv1 = dv0 + 8;
+            so0[dv0] = acc[dv_t][0];
+            so1[dv0] = acc[dv_t][1];
+            so0[dv1] = acc[dv_t][2];
+            so1[dv1] = acc[dv_t][3];
+        }
+        if (gid == 0) {
+            split_ml[((size_t)jqh0 * kDfSplits + sp) * 2 + 0] = m0;
+            split_ml[((size_t)jqh0 * kDfSplits + sp) * 2 + 1] = l0;
+            split_ml[((size_t)jqh1 * kDfSplits + sp) * 2 + 0] = m1;
+            split_ml[((size_t)jqh1 * kDfSplits + sp) * 2 + 1] = l1;
+        }
     }
 }
 
-// Exact FP32 scalar reference for dflash2_test_attn_compare (Grid = (16), Block = 256)
+// Exact FP32 scalar reference for dflash2_test_attn_compare (Grid = (kDfQHeads), Block = 256)
 __global__ void k_df_sliding_attn_ref(const __nv_bfloat16* __restrict__ q_buf,
                                       const __nv_bfloat16* __restrict__ k_buf,
                                       const __nv_bfloat16* __restrict__ v_buf,
@@ -530,7 +547,7 @@ __global__ void k_df_sliding_attn_ref(const __nv_bfloat16* __restrict__ q_buf,
                                       __nv_bfloat16* __restrict__ out,
                                       int pa) {
     const int qh   = blockIdx.x;
-    const int kvh  = qh >> 3;
+    const int kvh  = qh / kDfGqaRatio;
     const int j    = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int jqh  = j * kDfQHeads + qh;
@@ -825,7 +842,8 @@ __global__ void k_df_sliding_attn_mma_split1_batch_s(const __nv_bfloat16* __rest
                                                      float* __restrict__ split_o,
                                                      float* __restrict__ split_ml,
                                                      __nv_bfloat16* __restrict__ direct_out,
-                                                     int blk) {
+                                                     int blk,
+                                                     bool is_causal = false) {
     constexpr int kTile = 16;
     constexpr int kKS   = 136;
     constexpr int kVtS  = 18;
@@ -856,8 +874,8 @@ __global__ void k_df_sliding_attn_mma_split1_batch_s(const __nv_bfloat16* __rest
 
     if constexpr (SPLITS > 1) {
         if (i_beg >= i_end) {
-            if (wid < blk && lane < 8) {
-                const int jqh = wid * kDfQHeads + kvh * 8 + lane;
+            if (wid < blk && lane < kDfGqaRatio) {
+                const int jqh = wid * kDfQHeads + kvh * kDfGqaRatio + lane;
                 split_ml_b[((size_t)jqh * SPLITS + sp) * 2 + 0] = -FLT_MAX;
                 split_ml_b[((size_t)jqh * SPLITS + sp) * 2 + 1] = 0.0f;
             }
@@ -873,12 +891,17 @@ __global__ void k_df_sliding_attn_mma_split1_batch_s(const __nv_bfloat16* __rest
 
     constexpr float kInvSqrt128 = 0.08838834764831845f;
     for (int idx = threadIdx.x; idx < blk * 8 * 64; idx += 256) {
-        int j = idx >> 9, q = (idx >> 6) & 7, d2 = (idx & 63) * 2, qh = kvh * 8 + q;
-        const __nv_bfloat162 q2 = *reinterpret_cast<const __nv_bfloat162*>(q_b + ((size_t)j * kDfQHeads + qh) * 128 + d2);
-        float2 qf = __bfloat1622float2(q2);
-        qf.x = fminf(fmaxf(qf.x * kInvSqrt128, -65000.0f), 65000.0f);
-        qf.y = fminf(fmaxf(qf.y * kInvSqrt128, -65000.0f), 65000.0f);
-        *reinterpret_cast<__half2*>(&sm_q[j][q][d2]) = __float22half2_rn(qf);
+        int j = idx >> 9, q = (idx >> 6) & 7, d2 = (idx & 63) * 2;
+        if (q < kDfGqaRatio) {
+            int qh = kvh * kDfGqaRatio + q;
+            const __nv_bfloat162 q2 = *reinterpret_cast<const __nv_bfloat162*>(q_b + ((size_t)j * kDfQHeads + qh) * 128 + d2);
+            float2 qf = __bfloat1622float2(q2);
+            qf.x = fminf(fmaxf(qf.x * kInvSqrt128, -65000.0f), 65000.0f);
+            qf.y = fminf(fmaxf(qf.y * kInvSqrt128, -65000.0f), 65000.0f);
+            *reinterpret_cast<__half2*>(&sm_q[j][q][d2]) = __float22half2_rn(qf);
+        } else {
+            *reinterpret_cast<uint32_t*>(&sm_q[j][q][d2]) = 0u;
+        }
     }
     __syncthreads();
 
@@ -916,7 +939,7 @@ __global__ void k_df_sliding_attn_mma_split1_batch_s(const __nv_bfloat16* __rest
                 const int bj = i - ctx_len;
                 kp = k_b + ((size_t)bj * kDfKVHeads + kvh) * 128;
                 vp = v_b + ((size_t)bj * kDfKVHeads + kvh) * 128;
-                mask = (uint8_t)(blk_mask & ~((1u << bj) - 1u));
+                mask = is_causal ? (uint8_t)(blk_mask & ~((1u << bj) - 1u)) : blk_mask;
             }
             if (c_u4 == 0) sm_mask[b_ld] = mask;
             uint4 kh = bf16x8_to_f16x8_clamped(__ldg(reinterpret_cast<const uint4*>(kp) + c_u4));
@@ -1007,8 +1030,8 @@ __global__ void k_df_sliding_attn_mma_split1_batch_s(const __nv_bfloat16* __rest
         __syncthreads();
     }
 
-    if (wid < blk) {
-        const int jqh0 = wid * kDfQHeads + kvh * 8 + tid * 2 + 0, jqh1 = jqh0 + 1;
+    if (wid < blk && tid * 2 < kDfGqaRatio) {
+        const int jqh0 = wid * kDfQHeads + kvh * kDfGqaRatio + tid * 2 + 0, jqh1 = jqh0 + 1;
         if constexpr (SPLITS == 1) {
             const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
             const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
@@ -1063,10 +1086,11 @@ static inline void launch_df_sliding_attn_batch(const __nv_bfloat16* q_buf,
                                                 cudaStream_t stream) {
     const int sp = pick_df_batch_splits(B);
     const int T_tot = B * blk;
+    const bool is_causal = df2_is_causal();
     auto go = [&](auto tag) {
         constexpr int S = decltype(tag)::value;
         k_df_sliding_attn_mma_split1_batch_s<S><<<dim3(S, kDfKVHeads, B), 256, 0, stream>>>(
-            q_buf, k_buf, v_buf, d_meta, layer_l, split_o, split_ml, attn_out, blk);
+            q_buf, k_buf, v_buf, d_meta, layer_l, split_o, split_ml, attn_out, blk, is_causal);
         if constexpr (S > 1) {
             k_df_sliding_attn_split2_s<S><<<T_tot * kDfQHeads, 128, 0, stream>>>(split_o, split_ml, attn_out);
         }
@@ -1496,8 +1520,9 @@ void dflash2_draft_block(cublasHandle_t cublas,
         const DFlash2LayerWeights& dl = df.layers[l];
 
         // Attention sublayer (ws.normed already computed by layer0 norm or prev layer fused conv+add+norm!)
+        constexpr int kDfHiddenVecs = kHidden >> 3;
         bf16_linear(cublas, dl.attn_conv_proj, ws.normed, ws.conv_coeff, kDfBlock, kDfConvProjDim, kHidden, stream, false);
-        k_df_grouped_conv_u4<<<kDfBlock, 256, 0, stream>>>(ws.normed, ws.conv_coeff, dl.attn_conv_base, ws.conv_in, 0);
+        k_df_grouped_conv_u4<<<kDfBlock, kDfHiddenVecs, 0, stream>>>(ws.normed, ws.conv_coeff, dl.attn_conv_base, ws.conv_in, 0);
 
         if (!dense_linear_3way_smallm(dl.q_proj, ws.q_buf, dl.k_proj, ws.k_buf, dl.v_proj, ws.v_buf,
                                       ws.conv_in, kDfBlock, stream, fp8_scratch)) {
@@ -1509,22 +1534,22 @@ void dflash2_draft_block(cublasHandle_t cublas,
         dim3 g_qk(kDfBlock, kDfQHeads + kDfKVHeads);
         k_df_qk_norm_rope<<<g_qk, 128, 0, stream>>>(ws.q_buf, ws.k_buf, dl.q_norm, dl.k_norm, pos_anchor, d_meta);
 
-        dim3 g_att(kDfSplits, kDfKVHeads); // 14 x 2 = 28 CTAs (exact 2 waves on 14 SMs, 8x less KV reads!)
+        dim3 g_att(kDfSplits, kDfKVHeads);
         k_df_sliding_attn_mma_split1<<<g_att, 256, 0, stream>>>(
             ws.q_buf, ws.k_buf, ws.v_buf,
             ring.k_ring + (size_t)l * layer_stride,
             ring.v_ring + (size_t)l * layer_stride,
-            ws.split_o, ws.split_ml, pos_anchor, d_meta);
+            ws.split_o, ws.split_ml, pos_anchor, d_meta, df2_is_causal());
         k_df_sliding_attn_split2<<<kDfBlock * kDfQHeads, 128, 0, stream>>>(
             ws.split_o, ws.split_ml, ws.attn_out);
 
         dense_linear(cublas, dl.o_proj, ws.attn_out, ws.proj_out, kDfBlock, fp8_scratch, stream, false);
-        k_df_grouped_conv_add_norm_u4<<<kDfBlock, 256, 0, stream>>>(
+        k_df_grouped_conv_add_norm_u4<<<kDfBlock, kDfHiddenVecs, 0, stream>>>(
             ws.proj_out, ws.conv_coeff, dl.attn_conv_base, ws.residual, dl.post_attn_norm, ws.normed);
 
         // MLP sublayer
         bf16_linear(cublas, dl.mlp_conv_proj, ws.normed, ws.conv_coeff, kDfBlock, kDfConvProjDim, kHidden, stream, false);
-        k_df_grouped_conv_u4<<<kDfBlock, 256, 0, stream>>>(ws.normed, ws.conv_coeff, dl.mlp_conv_base, ws.conv_in, 0);
+        k_df_grouped_conv_u4<<<kDfBlock, kDfHiddenVecs, 0, stream>>>(ws.normed, ws.conv_coeff, dl.mlp_conv_base, ws.conv_in, 0);
 
         if (!dense_linear_silu_gate_up_smallm(dl.gate_proj, dl.up_proj, ws.conv_in, ws.mlp_gate, kDfBlock, stream, fp8_scratch)) {
             dense_linear(cublas, dl.gate_proj, ws.conv_in, ws.mlp_gate, kDfBlock, fp8_scratch, stream, false);
@@ -1534,7 +1559,7 @@ void dflash2_draft_block(cublasHandle_t cublas,
         }
         dense_linear(cublas, dl.down_proj, ws.mlp_gate, ws.proj_out, kDfBlock, fp8_scratch, stream, false);
         const __nv_bfloat16* next_nw = (l + 1 < kDfLayers) ? df.layers[l + 1].input_norm : df.norm;
-        k_df_grouped_conv_add_norm_u4<<<kDfBlock, 256, 0, stream>>>(
+        k_df_grouped_conv_add_norm_u4<<<kDfBlock, kDfHiddenVecs, 0, stream>>>(
             ws.proj_out, ws.conv_coeff, dl.mlp_conv_base, ws.residual, next_nw, ws.normed);
     }
 
@@ -1592,12 +1617,13 @@ void dflash2_draft_batch(cublasHandle_t cublas,
     dim3 g_qk(kDfBlock, kDfQHeads + kDfKVHeads);
     dim3 g_att(kDfSplits, kDfKVHeads);
 
+    constexpr int kDfHiddenVecs = kHidden >> 3;
     rmsnorm_plain_bf16(ws.residual, df.layers[0].input_norm, ws.normed, T_tot, kHidden, stream);
     for (int l = 0; l < kDfLayers; ++l) {
         const DFlash2LayerWeights& dl = df.layers[l];
 
         bf16_linear(cublas, dl.attn_conv_proj, ws.normed, ws.conv_coeff, T_tot, kDfConvProjDim, kHidden, stream, false);
-        k_df_grouped_conv_u4<<<T_tot, 256, 0, stream>>>(ws.normed, ws.conv_coeff, dl.attn_conv_base, ws.conv_in, 0);
+        k_df_grouped_conv_u4<<<T_tot, kDfHiddenVecs, 0, stream>>>(ws.normed, ws.conv_coeff, dl.attn_conv_base, ws.conv_in, 0);
 
         if (!dense_linear_3way_smallm(dl.q_proj, ws.q_buf, dl.k_proj, ws.k_buf, dl.v_proj, ws.v_buf,
                                       ws.conv_in, T_tot, stream, fp8_scratch)) {
@@ -1616,17 +1642,17 @@ void dflash2_draft_batch(cublasHandle_t cublas,
                 qb, kb, vb,
                 rings[b]->k_ring + (size_t)l * layer_stride,
                 rings[b]->v_ring + (size_t)l * layer_stride,
-                ws.split_o, ws.split_ml, h_pos_anchors[b], nullptr);
+                ws.split_o, ws.split_ml, h_pos_anchors[b], nullptr, df2_is_causal());
             k_df_sliding_attn_split2<<<kDfBlock * kDfQHeads, 128, 0, stream>>>(
                 ws.split_o, ws.split_ml, ob);
         }
 
         dense_linear(cublas, dl.o_proj, ws.attn_out, ws.proj_out, T_tot, fp8_scratch, stream, false);
-        k_df_grouped_conv_add_norm_u4<<<T_tot, 256, 0, stream>>>(
+        k_df_grouped_conv_add_norm_u4<<<T_tot, kDfHiddenVecs, 0, stream>>>(
             ws.proj_out, ws.conv_coeff, dl.attn_conv_base, ws.residual, dl.post_attn_norm, ws.normed);
 
         bf16_linear(cublas, dl.mlp_conv_proj, ws.normed, ws.conv_coeff, T_tot, kDfConvProjDim, kHidden, stream, false);
-        k_df_grouped_conv_u4<<<T_tot, 256, 0, stream>>>(ws.normed, ws.conv_coeff, dl.mlp_conv_base, ws.conv_in, 0);
+        k_df_grouped_conv_u4<<<T_tot, kDfHiddenVecs, 0, stream>>>(ws.normed, ws.conv_coeff, dl.mlp_conv_base, ws.conv_in, 0);
 
         if (!dense_linear_silu_gate_up_smallm(dl.gate_proj, dl.up_proj, ws.conv_in, ws.mlp_gate, T_tot, stream, fp8_scratch)) {
             dense_linear(cublas, dl.gate_proj, ws.conv_in, ws.mlp_gate, T_tot, fp8_scratch, stream, false);
@@ -1636,11 +1662,11 @@ void dflash2_draft_batch(cublasHandle_t cublas,
         }
         dense_linear(cublas, dl.down_proj, ws.mlp_gate, ws.proj_out, T_tot, fp8_scratch, stream, false);
         const __nv_bfloat16* next_nw = (l + 1 < kDfLayers) ? df.layers[l + 1].input_norm : df.norm;
-        k_df_grouped_conv_add_norm_u4<<<T_tot, 256, 0, stream>>>(
+        k_df_grouped_conv_add_norm_u4<<<T_tot, kDfHiddenVecs, 0, stream>>>(
             ws.proj_out, ws.conv_coeff, dl.mlp_conv_base, ws.residual, next_nw, ws.normed);
     }
 
-    k_df_pack_pred_h<<<P_tot, 256, 0, stream>>>(ws.normed, ws.proj_out);
+    k_df_pack_pred_h<<<P_tot, kDfHiddenVecs, 0, stream>>>(ws.normed, ws.proj_out);
 
     lm_head_topk16_f32(cublas, target_lm_head, ws.proj_out, ws.cand_ids, ws.unary_vals,
                        ws.topk_tmp_v, ws.topk_tmp_i, ws.logits_f32, P_tot, fp8_scratch, stream,
@@ -1688,12 +1714,13 @@ void dflash2_draft_batch_meta(cublasHandle_t cublas,
     k_df_fill_block_ids_batch_meta<<<1, 64, 0, stream>>>(ws.block_ids, d_meta, B, blk);
     embed_lookup_bf16(target_embed, ws.block_ids, ws.residual, T_tot, false, stream);
 
+    constexpr int kDfHiddenVecs = kHidden >> 3;
     rmsnorm_plain_bf16(ws.residual, df.layers[0].input_norm, ws.normed, T_tot, kHidden, stream);
     for (int l = 0; l < kDfLayers; ++l) {
         const DFlash2LayerWeights& dl = df.layers[l];
 
         bf16_linear(cublas, dl.attn_conv_proj, ws.normed, ws.conv_coeff, T_tot, kDfConvProjDim, kHidden, stream, false);
-        k_df_grouped_conv_u4<<<T_tot, 256, 0, stream>>>(ws.normed, ws.conv_coeff, dl.attn_conv_base, ws.conv_in, 0, blk);
+        k_df_grouped_conv_u4<<<T_tot, kDfHiddenVecs, 0, stream>>>(ws.normed, ws.conv_coeff, dl.attn_conv_base, ws.conv_in, 0, blk);
 
         if (!dense_linear_3way_smallm(dl.q_proj, ws.q_buf, dl.k_proj, ws.k_buf, dl.v_proj, ws.v_buf,
                                       ws.conv_in, T_tot, stream, fp8_scratch)) {
@@ -1709,11 +1736,11 @@ void dflash2_draft_batch_meta(cublasHandle_t cublas,
                                      ws.split_o, ws.split_ml, ws.attn_out, B, blk, stream);
 
         dense_linear(cublas, dl.o_proj, ws.attn_out, ws.proj_out, T_tot, fp8_scratch, stream, false);
-        k_df_grouped_conv_add_norm_u4<<<T_tot, 256, 0, stream>>>(
+        k_df_grouped_conv_add_norm_u4<<<T_tot, kDfHiddenVecs, 0, stream>>>(
             ws.proj_out, ws.conv_coeff, dl.attn_conv_base, ws.residual, dl.post_attn_norm, ws.normed, blk);
 
         bf16_linear(cublas, dl.mlp_conv_proj, ws.normed, ws.conv_coeff, T_tot, kDfConvProjDim, kHidden, stream, false);
-        k_df_grouped_conv_u4<<<T_tot, 256, 0, stream>>>(ws.normed, ws.conv_coeff, dl.mlp_conv_base, ws.conv_in, 0, blk);
+        k_df_grouped_conv_u4<<<T_tot, kDfHiddenVecs, 0, stream>>>(ws.normed, ws.conv_coeff, dl.mlp_conv_base, ws.conv_in, 0, blk);
 
         if (!dense_linear_silu_gate_up_smallm(dl.gate_proj, dl.up_proj, ws.conv_in, ws.mlp_gate, T_tot, stream, fp8_scratch)) {
             dense_linear(cublas, dl.gate_proj, ws.conv_in, ws.mlp_gate, T_tot, fp8_scratch, stream, false);
@@ -1723,11 +1750,11 @@ void dflash2_draft_batch_meta(cublasHandle_t cublas,
         }
         dense_linear(cublas, dl.down_proj, ws.mlp_gate, ws.proj_out, T_tot, fp8_scratch, stream, false);
         const __nv_bfloat16* next_nw = (l + 1 < kDfLayers) ? df.layers[l + 1].input_norm : df.norm;
-        k_df_grouped_conv_add_norm_u4<<<T_tot, 256, 0, stream>>>(
+        k_df_grouped_conv_add_norm_u4<<<T_tot, kDfHiddenVecs, 0, stream>>>(
             ws.proj_out, ws.conv_coeff, dl.mlp_conv_base, ws.residual, next_nw, ws.normed, blk);
     }
 
-    k_df_pack_pred_h_blk<<<P_tot, 256, 0, stream>>>(ws.normed, ws.proj_out, blk);
+    k_df_pack_pred_h_blk<<<P_tot, kDfHiddenVecs, 0, stream>>>(ws.normed, ws.proj_out, blk);
 
     lm_head_topk16_f32(cublas, target_lm_head, ws.proj_out, ws.cand_ids, ws.unary_vals,
                        ws.topk_tmp_v, ws.topk_tmp_i, ws.logits_f32, P_tot, fp8_scratch, stream,
@@ -1760,7 +1787,7 @@ void dflash2_test_attn_compare(const __nv_bfloat16* q_buf,
                                cudaStream_t stream) {
     k_df_sliding_attn_ref<<<kDfQHeads, 256, 0, stream>>>(q_buf, k_buf, v_buf, k_ring_l, v_ring_l, out_ref, pos_anchor);
     k_df_sliding_attn_mma_split1<<<dim3(kDfSplits, kDfKVHeads), 256, 0, stream>>>(
-        q_buf, k_buf, v_buf, k_ring_l, v_ring_l, split_o, split_ml, pos_anchor, nullptr);
+        q_buf, k_buf, v_buf, k_ring_l, v_ring_l, split_o, split_ml, pos_anchor, nullptr, /*is_causal=*/true);
     k_df_sliding_attn_split2<<<kDfBlock * kDfQHeads, 128, 0, stream>>>(split_o, split_ml, out_fast);
 }
 
