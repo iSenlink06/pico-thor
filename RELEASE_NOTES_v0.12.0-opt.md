@@ -9,8 +9,9 @@
    - Dynamically shrinks draft tree width under multi-slot batching (`C=4` heterogeneous concurrency `+2.9%` on Thor).
 3. **Zero-Writeback Argmax LM Head + `M=1` `L2::cs` Hint + Ping-Pong HTTP Overlap**:
    - `PICO_CERT_LMHEAD` defaults to `0` (opt-in via env) after silicon validation on Qwen4-35B; saves `276 MiB` VRAM while preserving bit-exact parity.
-4. **New Endpoints & Compile-Time Zero-Spill Gate**:
+4. **New Endpoints, Version Reporting & Compile-Time Zero-Spill Gate**:
    - Added `POST /v1/nll` (exact FP32 token NLL & PPL evaluation).
+   - Updated runtime version reporting (`"0.12.0-opt"`) across both `pico-qwen4` (`/api/extra/version`) and `pico-muse` (`/health`).
    - `build_thor.sh` enforces `cuobjdump --dump-resource-usage` `[0-spill]` across all `pico-qwen4` and `pico-muse` kernels.
    - `pico-muse` restricts `L2::evict_first` to large Target projections (`>=32M`), keeping `DFlash-2` L2-hot.
 
