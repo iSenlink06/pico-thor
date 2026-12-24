@@ -39,9 +39,9 @@ CU_SRCS := \
 	$(SRC_DIR)/kernels/moe_nvfp4.cu \
 	$(SRC_DIR)/kernels/dflash2.cu \
 	$(SRC_DIR)/kernels/vision.cu \
+	$(SRC_DIR)/paged_kv.cu \
 	$(SRC_DIR)/kv_l2_cache.cu \
 	$(SRC_DIR)/engine.cu \
-	$(SRC_DIR)/pp_pipeline.cu \
 	$(SRC_DIR)/http/pico_engine_runner.cu \
 	$(SRC_DIR)/main.cu
 
@@ -107,9 +107,9 @@ test-spec-tree: dirs $(SRC_DIR)/spec_tree.hpp tests/test_spec_tree.cpp
 # ============================================================================
 MUSE_DIR      := muse
 MUSE_HDRS     := $(wildcard $(MUSE_DIR)/*.cuh $(MUSE_DIR)/*.hpp) $(SRC_DIR)/safetensors.hpp
-MUSE_CU_SRCS  := $(MUSE_DIR)/weights.cu $(MUSE_DIR)/kernels.cu $(MUSE_DIR)/engine.cu $(MUSE_DIR)/main.cu
+MUSE_CU_SRCS  := $(MUSE_DIR)/weights.cu $(MUSE_DIR)/kernels.cu $(MUSE_DIR)/vision.cu $(MUSE_DIR)/engine.cu $(MUSE_DIR)/main.cu
 MUSE_CU_OBJS  := $(patsubst $(MUSE_DIR)/%.cu,$(BUILD_DIR)/muse/%.o,$(MUSE_CU_SRCS))
-MUSE_CPP_OBJS := $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/muse/tokenizer.o
+MUSE_CPP_OBJS := $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/muse/tokenizer.o $(BUILD_DIR)/muse/vision_prep.o
 MUSE_TARGET   := $(BUILD_DIR)/pico-muse
 
 muse-dirs:
@@ -127,10 +127,10 @@ $(MUSE_TARGET): $(MUSE_CPP_OBJS) $(MUSE_CU_OBJS)
 muse: muse-dirs $(MUSE_TARGET)
 
 # Host-only unit tests (ASan+UBSan safe, runs on Mac or Thor without CUDA)
-test-muse: muse-dirs $(MUSE_DIR)/tokenizer.cpp $(MUSE_DIR)/chat_template.hpp $(MUSE_DIR)/muse_tree.hpp tests/test_muse.cpp
+test-muse: muse-dirs $(MUSE_DIR)/tokenizer.cpp $(MUSE_DIR)/vision_prep.cpp $(MUSE_DIR)/chat_template.hpp $(MUSE_DIR)/muse_tree.hpp tests/test_muse.cpp
 	$(CXX) -O1 -g -std=c++20 -Wall -Wextra -Wno-unused-parameter -fsanitize=address,undefined \
 		-I$(SRC_DIR) -I$(MUSE_DIR) -Ithird_party \
-		$(MUSE_DIR)/tokenizer.cpp tests/test_muse.cpp -o $(BUILD_DIR)/muse/test_muse
+		$(MUSE_DIR)/tokenizer.cpp $(MUSE_DIR)/vision_prep.cpp tests/test_muse.cpp -o $(BUILD_DIR)/muse/test_muse -lpthread
 	./$(BUILD_DIR)/muse/test_muse
 
 clean:

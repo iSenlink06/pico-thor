@@ -1,7 +1,5 @@
 #include "qsa.cuh"
 #include "dense.cuh"
-#include "../pp_peak.hpp"
-#include <unordered_map>
 
 #include <cuda.h>
 #include <algorithm>
@@ -11,8 +9,6 @@
 #include <vector>
 
 namespace pico {
-static std::unordered_map<const uint8_t*, GpuBuf> g_expanded_kviqk;
-void reset_qsa_expand_cache() { g_expanded_kviqk.clear(); }
 namespace {
 
 // 25% partial NeoX RoPE helper (rotary_dim=64 -> pairs (d, d+32) for d=0..31, theta=1e7)
@@ -289,7 +285,7 @@ __global__ void k_qsa_kv_norm_rope_store_v8(const __nv_bfloat16* __restrict__ k_
         }
     }
 
-    const size_t slot_row = (size_t)pos * kQsaKVHeads + h;
+    const size_t slot_row = qsa_phys_tok(cache, pos) * kQsaKVHeads + h;
     if (cache.kv_dtype == KvDType::BF16) {
         uint32_t ko[8];
         __nv_bfloat162* kop = reinterpret_cast<__nv_bfloat162*>(ko);
@@ -474,7 +470,8 @@ __global__ void k_qsa_kv_norm_rope_store(const __nv_bfloat16* __restrict__ k_in,
     __syncthreads();
     float k_final = sm_k[d];
 
-    const size_t slot_off = ((size_t)pos * kQsaKVHeads + h) * 256 + d;
+    const size_t p_pos = qsa_phys_tok(cache, pos);
+    const size_t slot_off = (p_pos * kQsaKVHeads + h) * 256 + d;
     if (cache.kv_dtype == KvDType::BF16) {
         cache.k_bf16[slot_off] = f32_to_bf16(k_final);
         cache.v_bf16[slot_off] = f32_to_bf16(vv);
@@ -494,8 +491,8 @@ __global__ void k_qsa_kv_norm_rope_store(const __nv_bfloat16* __restrict__ k_in,
                 float sv = (av > 1e-12f) ? (av / 448.0f) : 1.0f;
                 sm_mk[0] = sk;
                 sm_mv[0] = sv;
-                cache.k_scale[(size_t)pos * kQsaKVHeads + h] = __float2half(sk);
-                cache.v_scale[(size_t)pos * kQsaKVHeads + h] = __float2half(sv);
+                cache.k_scale[p_pos * kQsaKVHeads + h] = __float2half(sk);
+                cache.v_scale[p_pos * kQsaKVHeads + h] = __float2half(sv);
             }
         }
         __syncthreads();
@@ -602,7 +599,7 @@ __global__ void k_qsa_idx_k_compress(const __nv_bfloat16* __restrict__ iqk,
             sm_mean[d] = m * sm_red[0] * wn;
             __syncthreads();
 
-            __nv_bfloat16* dst = cache.idx_k_comp + (size_t)g * 128;
+            __nv_bfloat16* dst = cache.idx_k_comp + qsa_phys_grp(cache, g) * 128;
             if (d < 32) {
                 float x0 = sm_mean[d];
                 float x1 = sm_mean[d + 32];
@@ -665,7 +662,7 @@ __global__ void k_qsa_idx_k_compress_prefill(const __nv_bfloat16* __restrict__ i
     sm_mean[d] = m * sm_red[0] * wn;
     __syncthreads();
 
-    __nv_bfloat16* dst = cache.idx_k_comp + (size_t)g * 128;
+    __nv_bfloat16* dst = cache.idx_k_comp + qsa_phys_grp(cache, g) * 128;
     if (d < 32) {
         float x0 = sm_mean[d];
         float x1 = sm_mean[d + 32];
@@ -778,7 +775,7 @@ k_qsa_idx_k_compress_prefill_v8(const __nv_bfloat16* __restrict__ iqk,
     __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(outv);
 #pragma unroll
     for (int k = 0; k < 8; ++k) op[k] = __floats2bfloat162_rn(sum[k * 2 + 0], sum[k * 2 + 1]);
-    st_v8_u32(cache.idx_k_comp + (size_t)g * 128 + ql * 16, outv);
+    st_v8_u32(cache.idx_k_comp + qsa_phys_grp(cache, g) * 128 + ql * 16, outv);
 }
 
 __global__ void k_qsa_idx_k_save_tail(const __nv_bfloat16* __restrict__ iqk,
@@ -858,7 +855,7 @@ __global__ void k_qsa_prep_fused_smallt(__nv_bfloat16* q_gate,
                 __syncthreads();
                 if (d < 128) sm_mean[d] = m * sm_red[0] * wn;
                 __syncthreads();
-                __nv_bfloat16* dst = cache.idx_k_comp + (size_t)g * 128;
+                __nv_bfloat16* dst = cache.idx_k_comp + qsa_phys_grp(cache, g) * 128;
                 if (d < 32) {
                     float x0 = sm_mean[d], x1 = sm_mean[d + 32];
                     apply_rope64_pair(x0, x1, g_pos + rdelta, d);
@@ -941,7 +938,8 @@ __global__ void k_qsa_prep_fused_smallt(__nv_bfloat16* q_gate,
         }
         __syncthreads();
         float k_final = sm_k[d];
-        const size_t slot_off = ((size_t)pos * kQsaKVHeads + h) * 256 + d;
+        const size_t p_pos = qsa_phys_tok(cache, pos);
+        const size_t slot_off = (p_pos * kQsaKVHeads + h) * 256 + d;
         if (cache.kv_dtype == KvDType::BF16) {
             cache.k_bf16[slot_off] = f32_to_bf16(k_final);
             cache.v_bf16[slot_off] = f32_to_bf16(vv);
@@ -958,8 +956,8 @@ __global__ void k_qsa_prep_fused_smallt(__nv_bfloat16* q_gate,
                     float sk = (ak > 1e-12f) ? (ak / 448.0f) : 1.0f;
                     float sv = (av > 1e-12f) ? (av / 448.0f) : 1.0f;
                     sm_mk[0] = sk; sm_mv[0] = sv;
-                    cache.k_scale[(size_t)pos * kQsaKVHeads + h] = __float2half(sk);
-                    cache.v_scale[(size_t)pos * kQsaKVHeads + h] = __float2half(sv);
+                    cache.k_scale[p_pos * kQsaKVHeads + h] = __float2half(sk);
+                    cache.v_scale[p_pos * kQsaKVHeads + h] = __float2half(sv);
                 }
             }
             __syncthreads();
@@ -1312,8 +1310,24 @@ __global__ void k_qsa_indexer_relu_topk_bf16_large(__nv_bfloat16* __restrict__ s
 }
 
 // Device helper: 256-bit ld_v8_u32 + mma_bf16_m16n8k16 T=1 Indexer Scorer (hits 263.2 GB/s peak, 0 SMEM, 0 barriers!)
+__global__ void k_qsa_gather_paged_idx(const __nv_bfloat16* __restrict__ idx_k_pool,
+                                           const int32_t* __restrict__ kv_page_table,
+                                           __nv_bfloat16* __restrict__ idx_contig_out,
+                                           int max_groups) {
+    const int g0  = (int)blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int hl  = threadIdx.x & 31;
+    const int str = (int)gridDim.x * 8;
+    for (int g = g0; g < max_groups; g += str) {
+        const size_t pg = qsa_pt_grp(kv_page_table, g);
+        const uint2* src = reinterpret_cast<const uint2*>(idx_k_pool + pg * 128);
+        uint2* dst       = reinterpret_cast<uint2*>(idx_contig_out + (size_t)g * 128);
+        dst[hl] = __ldg(src + hl);
+    }
+}
+
 __device__ __forceinline__ void qsa_idx_score_t1_v8_body(const __nv_bfloat16* iqk_b,
                                                          const __nv_bfloat16* idx_k_comp,
+                                                         const int32_t* kv_pt,
                                                          float* scores_buf,
                                                          int max_groups) {
     const int wid  = threadIdx.x >> 5;
@@ -1336,8 +1350,8 @@ __device__ __forceinline__ void qsa_idx_score_t1_v8_body(const __nv_bfloat16* iq
 
     for (int g0 = (blockIdx.x * 4 + wid) * 16; g0 < max_groups; g0 += g_stride) {
         const int row0 = g0 + gid, row1 = row0 + 8;
-        const __nv_bfloat16* K0 = (row0 < max_groups) ? (idx_k_comp + (size_t)row0 * 128) : nullptr;
-        const __nv_bfloat16* K1 = (row1 < max_groups) ? (idx_k_comp + (size_t)row1 * 128) : nullptr;
+        const __nv_bfloat16* K0 = (row0 < max_groups) ? (idx_k_comp + qsa_pt_grp(kv_pt, row0) * 128) : nullptr;
+        const __nv_bfloat16* K1 = (row1 < max_groups) ? (idx_k_comp + qsa_pt_grp(kv_pt, row1) * 128) : nullptr;
 
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         uint32_t k0[8], k1[8];
@@ -1670,6 +1684,7 @@ __device__ __forceinline__ void qsa_idx_topk_smallt_v2_body(const uint32_t* my_b
 template <int MAX_MT>
 __device__ __forceinline__ void qsa_idx_score_smallt_v8_body(const __nv_bfloat16* __restrict__ iqk_b,
                                                              const __nv_bfloat16* __restrict__ idx_k_comp,
+                                                             const int32_t* __restrict__ kv_pt,
                                                              float* __restrict__ scores_buf,
                                                              int n_scan_groups,
                                                              int row_stride,
@@ -1695,8 +1710,8 @@ __device__ __forceinline__ void qsa_idx_score_smallt_v8_body(const __nv_bfloat16
 
     for (int g0 = (blockIdx.x * 4 + wid) * 16; g0 < n_scan_groups; g0 += g_stride) {
         const int row0 = g0 + gid, row1 = row0 + 8;
-        const __nv_bfloat16* K0 = (row0 < n_scan_groups) ? (idx_k_comp + (size_t)row0 * 128) : nullptr;
-        const __nv_bfloat16* K1 = (row1 < n_scan_groups) ? (idx_k_comp + (size_t)row1 * 128) : nullptr;
+        const __nv_bfloat16* K0 = (row0 < n_scan_groups) ? (idx_k_comp + qsa_pt_grp(kv_pt, row0) * 128) : nullptr;
+        const __nv_bfloat16* K1 = (row1 < n_scan_groups) ? (idx_k_comp + qsa_pt_grp(kv_pt, row1) * 128) : nullptr;
 
         float d[MAX_MT][4];
 #pragma unroll
@@ -1758,6 +1773,7 @@ __device__ __forceinline__ void qsa_idx_score_smallt_v8_body(const __nv_bfloat16
 
 __global__ void k_qsa_idx_score_t1_v8(const __nv_bfloat16* iqk,
                                       const __nv_bfloat16* idx_k_comp,
+                                      const int32_t* kv_pt,
                                       float* scores_buf,
                                       int pos_start,
                                       const int32_t* d_pos_start) {
@@ -1765,7 +1781,7 @@ __global__ void k_qsa_idx_score_t1_v8(const __nv_bfloat16* iqk,
     const int max_groups = (pos0 + 1) >> 2;
     pdl_wait();
     if (max_groups <= kIdxTopBlocks) return;
-    qsa_idx_score_t1_v8_body(iqk, idx_k_comp, scores_buf, max_groups);
+    qsa_idx_score_t1_v8_body(iqk, idx_k_comp, kv_pt, scores_buf, max_groups);
 }
 
 __global__ void k_qsa_idx_topk_smallt_v2(const float* scores_buf,
@@ -1788,6 +1804,7 @@ __global__ void k_qsa_idx_topk_smallt_v2(const float* scores_buf,
 // 100% static CUDA Graph compatible, exact FP32 scoring, 2x higher throughput at 24K..262K ctx!
 __global__ void k_qsa_idx_score_t1(const __nv_bfloat16* __restrict__ iqk,
                                    const __nv_bfloat16* __restrict__ idx_k_comp,
+                                   const int32_t* __restrict__ kv_pt,
                                    float* __restrict__ scores_buf,
                                    int pos_start,
                                    const int32_t* __restrict__ d_pos_start) {
@@ -1808,7 +1825,7 @@ __global__ void k_qsa_idx_score_t1(const __nv_bfloat16* __restrict__ iqk,
     const uint32_t hw_mask = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
 
     for (int g = hg_id; g < max_groups; g += stride) {
-        const uint4 kv = __ldg(reinterpret_cast<const uint4*>(idx_k_comp + (size_t)g * 128) + hl);
+        const uint4 kv = __ldg(reinterpret_cast<const uint4*>(idx_k_comp + qsa_pt_grp(kv_pt, g) * 128) + hl);
         const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
         const float2 kf0 = __bfloat1622float2(kp[0]);
         const float2 kf1 = __bfloat1622float2(kp[1]);
@@ -1835,6 +1852,7 @@ __global__ void k_qsa_idx_score_t1(const __nv_bfloat16* __restrict__ iqk,
 // Tensor Core mma_bf16_m16n8k16 + 256-bit v8 + SMEM-cached Q Small-T (2 <= T <= 8) Indexer Scoring (100% static CUDA Graph safe!)
 __global__ void k_qsa_idx_score_smallt_mma(const __nv_bfloat16* __restrict__ iqk,
                                            const __nv_bfloat16* __restrict__ idx_k_comp,
+                                           const int32_t* __restrict__ kv_pt,
                                            float* __restrict__ scores_buf,
                                            int pos_start,
                                            int T,
@@ -1844,7 +1862,7 @@ __global__ void k_qsa_idx_score_smallt_mma(const __nv_bfloat16* __restrict__ iqk
     if (max_groups <= kIdxTopBlocks) return;
     pdl_wait();
     const int row_stride = (max_groups + 7) & ~7;
-    qsa_idx_score_smallt_v8_body<4>(iqk, idx_k_comp, scores_buf, max_groups, row_stride, T);
+    qsa_idx_score_smallt_v8_body<4>(iqk, idx_k_comp, kv_pt, scores_buf, max_groups, row_stride, T);
 }
 
 __global__ void k_qsa_idx_topk_smallt(const float* __restrict__ scores_buf,
@@ -6325,7 +6343,8 @@ void run_qsa_indexer_topk(cublasHandle_t cublas,
                           cudaStream_t stream,
                           const int32_t* d_pos_start = nullptr,
                           bool force_legacy_full = false,
-                          int max_groups_cap = 0) {
+                          int max_groups_cap = 0,
+                          const int32_t* kv_page_table = nullptr) {
     if (T <= 8) {
         static const int dec_idx_v2 = []() {
             const char* e = std::getenv("PICO_QSA_DEC_IDX_V2");
@@ -6334,13 +6353,13 @@ void run_qsa_indexer_topk(cublasHandle_t cublas,
         // Always launch unconditionally with static grid -> 100% CUDA Graph safe for pos 0..262K!
         if (T >= 2) {
             k_qsa_idx_score_smallt_mma<<<56, 128, 0, stream>>>(
-                scratch_iqk, idx_k_comp, static_cast<float*>(scratch_idx_buf), pos_start, T, d_pos_start);
+                scratch_iqk, idx_k_comp, kv_page_table, static_cast<float*>(scratch_idx_buf), pos_start, T, d_pos_start);
         } else if (dec_idx_v2) {
             k_qsa_idx_score_t1_v8<<<56, 128, 0, stream>>>(
-                scratch_iqk, idx_k_comp, static_cast<float*>(scratch_idx_buf), pos_start, d_pos_start);
+                scratch_iqk, idx_k_comp, kv_page_table, static_cast<float*>(scratch_idx_buf), pos_start, d_pos_start);
         } else {
             k_qsa_idx_score_t1<<<56, 128, 0, stream>>>(
-                scratch_iqk, idx_k_comp, static_cast<float*>(scratch_idx_buf), pos_start, d_pos_start);
+                scratch_iqk, idx_k_comp, kv_page_table, static_cast<float*>(scratch_idx_buf), pos_start, d_pos_start);
         }
         if (dec_idx_v2) {
             k_qsa_idx_topk_smallt_v2<<<T, 256, 0, stream>>>(
@@ -6354,6 +6373,19 @@ void run_qsa_indexer_topk(cublasHandle_t cublas,
     const int max_pos = pos_start + T - 1;
     const int max_groups = (max_pos + 1) >> 2;
     if (max_groups <= kIdxTopBlocks) return;
+    if (kv_page_table != nullptr) {
+        const int gather_groups = (max_groups + 127) & ~127;
+        const size_t gather_bytes = (((size_t)gather_groups * 128 * sizeof(__nv_bfloat16)) + 255ull) & ~255ull;
+        if (scratch_idx_bytes > gather_bytes + (4ull << 20)) {
+            __nv_bfloat16* idx_contig = static_cast<__nv_bfloat16*>(scratch_idx_buf);
+            k_qsa_gather_paged_idx<<<std::min(224, (max_groups + 7) / 8), 256, 0, stream>>>(
+                idx_k_comp, kv_page_table, idx_contig, max_groups);
+            idx_k_comp        = idx_contig;
+            max_groups_cap    = gather_groups;
+            scratch_idx_buf   = static_cast<uint8_t*>(scratch_idx_buf) + gather_bytes;
+            scratch_idx_bytes -= gather_bytes;
+        }
+    }
 
     const float alpha = 1.0f, beta = 0.0f;
     CUBLAS_CHECK(cublasSetStream(cublas, stream));
@@ -6371,7 +6403,7 @@ void run_qsa_indexer_topk(cublasHandle_t cublas,
         int v = std::atoi(e);
         return (v >= 7) ? 7 : v;
     }();
-    const int idx_mode = (idx_mode_env < 0) ? ((max_groups > 2048) ? 7 : 6) : idx_mode_env;
+    const int idx_mode = (idx_mode_env < 0) ? ((max_groups > 2048 && max_groups <= 65536) ? 7 : 6) : idx_mode_env;
 
     // Mode 7: Fused Blackwell sm_110a 2D TMA + tcgen05 BF16 Indexer + Packed uint32_t Filter (ZERO s_tile!)
     //   Packed (key<<16)|g_abs fits 100% exactly for max_groups <= 65536 (full 262,144 context!).
@@ -7382,7 +7414,8 @@ __global__ void k_qsa_attn_gqa8_mma(const __nv_bfloat16* __restrict__ q_gate,  /
                 else if (i < kIdxBudget) kv_pos = (my_topk[i >> 2] << 2) + (i & 3);
                 else kv_pos = tail_start + (i - kIdxBudget);
 
-                const size_t row_off = ((size_t)kv_pos * kQsaKVHeads + kvh) * 256;
+                const size_t p_kv = qsa_phys_tok(cache, kv_pos);
+            const size_t row_off = (p_kv * kQsaKVHeads + kvh) * 256;
                 if (cache.kv_dtype == KvDType::BF16) {
                     uint2 ku = __ldg(reinterpret_cast<const uint2*>(cache.k_bf16 + row_off) + q_idx);
                     uint2 vu = __ldg(reinterpret_cast<const uint2*>(cache.v_bf16 + row_off) + q_idx);
@@ -7399,8 +7432,8 @@ __global__ void k_qsa_attn_gqa8_mma(const __nv_bfloat16* __restrict__ q_gate,  /
                     sm_vt[d0 + 0][b] = __float2half_rn(v0.x); sm_vt[d0 + 1][b] = __float2half_rn(v0.y);
                     sm_vt[d0 + 2][b] = __float2half_rn(v1.x); sm_vt[d0 + 3][b] = __float2half_rn(v1.y);
                 } else {
-                    const __half ks = __ldg(cache.k_scale + (size_t)kv_pos * kQsaKVHeads + kvh);
-                    const __half vs = __ldg(cache.v_scale + (size_t)kv_pos * kQsaKVHeads + kvh);
+                    const __half ks = __ldg(cache.k_scale + p_kv * kQsaKVHeads + kvh);
+                    const __half vs = __ldg(cache.v_scale + p_kv * kQsaKVHeads + kvh);
                     const __half2 ks2 = __half2half2(ks);
                     const __half2 vs2 = __half2half2(vs);
                     uint32_t k4 = __ldg(reinterpret_cast<const uint32_t*>(cache.k_fp8 + row_off) + q_idx);
@@ -7551,7 +7584,8 @@ __device__ __forceinline__ void qsa_load_kv_tile4(const QsaLayerCache& cache,
             else if (i < kIdxBudget) kv_pos = (my_topk[i >> 2] << 2) + (i & 3);
             else kv_pos = tail_start + (i - kIdxBudget);
 
-            const size_t row_off = ((size_t)kv_pos * kQsaKVHeads + kvh) * 256;
+            const size_t p_kv = qsa_phys_tok(cache, kv_pos);
+            const size_t row_off = (p_kv * kQsaKVHeads + kvh) * 256;
             if (cache.kv_dtype == KvDType::BF16) {
                 uint2 ku = __ldg(reinterpret_cast<const uint2*>(cache.k_bf16 + row_off) + q_idx);
                 uint2 vu = __ldg(reinterpret_cast<const uint2*>(cache.v_bf16 + row_off) + q_idx);
@@ -7562,8 +7596,8 @@ __device__ __forceinline__ void qsa_load_kv_tile4(const QsaLayerCache& cache,
                 sm_k[b][d0 + 0] = k0.x; sm_k[b][d0 + 1] = k0.y; sm_k[b][d0 + 2] = k1.x; sm_k[b][d0 + 3] = k1.y;
                 sm_v[b][d0 + 0] = v0.x; sm_v[b][d0 + 1] = v0.y; sm_v[b][d0 + 2] = v1.x; sm_v[b][d0 + 3] = v1.y;
             } else {
-                const float ks = __half2float(__ldg(cache.k_scale + (size_t)kv_pos * kQsaKVHeads + kvh));
-                const float vs = __half2float(__ldg(cache.v_scale + (size_t)kv_pos * kQsaKVHeads + kvh));
+                const float ks = __half2float(__ldg(cache.k_scale + p_kv * kQsaKVHeads + kvh));
+                const float vs = __half2float(__ldg(cache.v_scale + p_kv * kQsaKVHeads + kvh));
                 uint32_t k4 = __ldg(reinterpret_cast<const uint32_t*>(cache.k_fp8 + row_off) + q_idx);
                 uint32_t v4 = __ldg(reinterpret_cast<const uint32_t*>(cache.v_fp8 + row_off) + q_idx);
                 unsigned int kh0, kh1, vh0, vh1;
@@ -7653,10 +7687,11 @@ __device__ __forceinline__ void qsa_load_kv16_to_smem(const QsaLayerCache& cache
                                                       __half* sm_k_row,
                                                       __half* sm_vt_base) {
     const int d0 = c * 16;
-    const size_t row_off = ((size_t)kv_pos * kQsaKVHeads + kvh) * 256;
+    const size_t p_kv = qsa_phys_tok(cache, kv_pos);
+            const size_t row_off = (p_kv * kQsaKVHeads + kvh) * 256;
     if (cache.kv_dtype == KvDType::FP8) {
-        const __half2 ks2 = __half2half2(__ldg(cache.k_scale + (size_t)kv_pos * kQsaKVHeads + kvh));
-        const __half2 vs2 = __half2half2(__ldg(cache.v_scale + (size_t)kv_pos * kQsaKVHeads + kvh));
+        const __half2 ks2 = __half2half2(__ldg(cache.k_scale + p_kv * kQsaKVHeads + kvh));
+        const __half2 vs2 = __half2half2(__ldg(cache.v_scale + p_kv * kQsaKVHeads + kvh));
         const uint4 k16 = __ldg(reinterpret_cast<const uint4*>(cache.k_fp8 + row_off) + c);
         const uint4 v16 = __ldg(reinterpret_cast<const uint4*>(cache.v_fp8 + row_off) + c);
         const uint32_t kw[4] = {k16.x, k16.y, k16.z, k16.w};
@@ -7788,13 +7823,14 @@ __device__ __forceinline__ void qsa_attn_t1_ldm_body(const __nv_bfloat16* q_gate
             if (!is_sparse) kv_pos = i;
             else if (i < kIdxBudget) kv_pos = (topk_groups[i >> 2] << 2) + (i & 3);
             else kv_pos = tail_start + (i - kIdxBudget);
-            const size_t row_off = ((size_t)kv_pos * kQsaKVHeads + kvh) * 256;
+            const size_t p_kv = qsa_phys_tok(cache, kv_pos);
+            const size_t row_off = (p_kv * kQsaKVHeads + kvh) * 256;
             if (is_fp8) {
                 ld_v8_u32_coherent(cache.k_fp8 + row_off + d0, kw);
                 ld_v8_u32_coherent(cache.v_fp8 + row_off + d0, vw);
                 if (c_v8 == 0) {
-                    sm_ks[b_row] = __half2float(cache.k_scale[(size_t)kv_pos * kQsaKVHeads + kvh]);
-                    sm_vs[b_row] = __half2float(cache.v_scale[(size_t)kv_pos * kQsaKVHeads + kvh]);
+                    sm_ks[b_row] = __half2float(cache.k_scale[qsa_phys_tok(cache, kv_pos) * kQsaKVHeads + kvh]);
+                    sm_vs[b_row] = __half2float(cache.v_scale[qsa_phys_tok(cache, kv_pos) * kQsaKVHeads + kvh]);
                 }
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
@@ -7994,12 +8030,13 @@ __device__ __forceinline__ void qsa_attn_t1_2w_body(const __nv_bfloat16* q_gate,
             if (!is_sparse) kv_pos = i;
             else if (i < kIdxBudget) kv_pos = (topk_groups[i >> 2] << 2) + (i & 3);
             else kv_pos = tail_start + (i - kIdxBudget);
-            const size_t row_off = ((size_t)kv_pos * kQsaKVHeads + kvh) * 256;
+            const size_t p_kv = qsa_phys_tok(cache, kv_pos);
+            const size_t row_off = (p_kv * kQsaKVHeads + kvh) * 256;
             ld_v8_u32_coherent(cache.k_fp8 + row_off + d0, kw);
             ld_v8_u32_coherent(cache.v_fp8 + row_off + d0, vw);
             if (c_v8 == 0) {
-                ks_r = __half2float(cache.k_scale[(size_t)kv_pos * kQsaKVHeads + kvh]);
-                vs_r = __half2float(cache.v_scale[(size_t)kv_pos * kQsaKVHeads + kvh]);
+                ks_r = __half2float(cache.k_scale[qsa_phys_tok(cache, kv_pos) * kQsaKVHeads + kvh]);
+                vs_r = __half2float(cache.v_scale[qsa_phys_tok(cache, kv_pos) * kQsaKVHeads + kvh]);
             }
         } else {
             ks_r = 0.0f; vs_r = 0.0f;
@@ -8040,7 +8077,8 @@ __device__ __forceinline__ void qsa_attn_t1_2w_body(const __nv_bfloat16* q_gate,
             if (!is_sparse) kv_pos = i;
             else if (i < kIdxBudget) kv_pos = (topk_groups[i >> 2] << 2) + (i & 3);
             else kv_pos = tail_start + (i - kIdxBudget);
-            const size_t row_off = ((size_t)kv_pos * kQsaKVHeads + kvh) * 256;
+            const size_t p_kv = qsa_phys_tok(cache, kv_pos);
+            const size_t row_off = (p_kv * kQsaKVHeads + kvh) * 256;
             const uint4* ks = reinterpret_cast<const uint4*>(cache.k_bf16 + row_off + d0);
             const uint4* vs = reinterpret_cast<const uint4*>(cache.v_bf16 + row_off + d0);
             if (c_v8 == 0) { sm_ks[buf_idx][b_row] = 1.0f; sm_vs[buf_idx][b_row] = 1.0f; }
@@ -8275,14 +8313,15 @@ __device__ __forceinline__ void qsa_attn_t1_4w32_body(const __nv_bfloat16* q_gat
                 if (!is_sparse) kv_pos = i;
                 else if (i < kIdxBudget) kv_pos = (topk_groups[i >> 2] << 2) + (i & 3);
                 else kv_pos = tail_start + (i - kIdxBudget);
-                const size_t row_off = ((size_t)kv_pos * kQsaKVHeads + kvh) * 256;
+                const size_t p_kv = qsa_phys_tok(cache, kv_pos);
+            const size_t row_off = (p_kv * kQsaKVHeads + kvh) * 256;
                 if (is_fp8) {
                     uint32_t kw[8], vw[8];
                     ld_v8_u32_coherent(cache.k_fp8 + row_off + d0, kw);
                     ld_v8_u32_coherent(cache.v_fp8 + row_off + d0, vw);
                     if (c_v8 == 0) {
-                        sm_ks[r] = __half2float(cache.k_scale[(size_t)kv_pos * kQsaKVHeads + kvh]);
-                        sm_vs[r] = __half2float(cache.v_scale[(size_t)kv_pos * kQsaKVHeads + kvh]);
+                        sm_ks[r] = __half2float(cache.k_scale[qsa_phys_tok(cache, kv_pos) * kQsaKVHeads + kvh]);
+                        sm_vs[r] = __half2float(cache.v_scale[qsa_phys_tok(cache, kv_pos) * kQsaKVHeads + kvh]);
                     }
 #pragma unroll
                     for (int q = 0; q < 4; ++q) {
@@ -8967,15 +9006,16 @@ __global__ void k_qsa_dequant_kv_headmajor(const QsaLayerCache cache,
     const int pos   = blockIdx.x;
     const int kvh   = blockIdx.y;
     const int q_idx = threadIdx.x; // 0..63 -> d0 = q_idx * 4
-    const size_t src_row = ((size_t)pos * kQsaKVHeads + kvh) * 256;
+    const size_t p_pos = qsa_phys_tok(cache, pos);
+    const size_t src_row = (p_pos * kQsaKVHeads + kvh) * 256;
     const size_t dst_row = ((size_t)kvh * N_kv + pos) * 256;
 
     if (cache.kv_dtype == KvDType::BF16) {
         reinterpret_cast<uint2*>(K_hm + dst_row)[q_idx] = __ldg(reinterpret_cast<const uint2*>(cache.k_bf16 + src_row) + q_idx);
         reinterpret_cast<uint2*>(V_hm + dst_row)[q_idx] = __ldg(reinterpret_cast<const uint2*>(cache.v_bf16 + src_row) + q_idx);
     } else {
-        const float ks = __half2float(__ldg(cache.k_scale + (size_t)pos * kQsaKVHeads + kvh));
-        const float vs = __half2float(__ldg(cache.v_scale + (size_t)pos * kQsaKVHeads + kvh));
+        const float ks = __half2float(__ldg(cache.k_scale + qsa_phys_tok(cache, pos) * kQsaKVHeads + kvh));
+        const float vs = __half2float(__ldg(cache.v_scale + qsa_phys_tok(cache, pos) * kQsaKVHeads + kvh));
         uint32_t k4 = __ldg(reinterpret_cast<const uint32_t*>(cache.k_fp8 + src_row) + q_idx);
         uint32_t v4 = __ldg(reinterpret_cast<const uint32_t*>(cache.v_fp8 + src_row) + q_idx);
         unsigned int kh0, kh1, vh0, vh1;
@@ -9342,7 +9382,8 @@ __global__ void k_qsa_gather_union_kv_fp8_1kvh(const QsaLayerCache cache,
         if (j < N_kv) {
             const int kv_pos = (j < u4) ? ((__ldg(g_blocks + (j >> 2)) << 2) + (j & 3))
                                         : (base_tail + (j - u4));
-            const size_t src_row = ((size_t)kv_pos * kQsaKVHeads + kvh) * 256;
+            const size_t p_kv = qsa_phys_tok(cache, kv_pos);
+            const size_t src_row = (p_kv * kQsaKVHeads + kvh) * 256;
             reinterpret_cast<uint4*>(K_u_fp8 + dst_k)[c_u4] =
                 __ldg(reinterpret_cast<const uint4*>(cache.k_fp8 + src_row) + c_u4);
             uint4 vv = __ldg(reinterpret_cast<const uint4*>(cache.v_fp8 + src_row) + c_u4);
@@ -9351,7 +9392,7 @@ __global__ void k_qsa_gather_union_kv_fp8_1kvh(const QsaLayerCache cache,
             sm_v[r][c_u4 * 4 + 2] = vv.z;
             sm_v[r][c_u4 * 4 + 3] = vv.w;
             if (c_u4 == 0) {
-                const size_t sc_src = (size_t)kv_pos * kQsaKVHeads + kvh;
+                const size_t sc_src = qsa_phys_tok(cache, kv_pos) * kQsaKVHeads + kvh;
                 K_u_sc[j] = __half2float(__ldg(cache.k_scale + sc_src));
                 V_u_sc[j] = __half2float(__ldg(cache.v_scale + sc_src));
             }
@@ -10635,7 +10676,8 @@ k_qsa_flash_union_fp8(const __nv_bfloat16* __restrict__ q_gate,      // [T, 16, 
             if (bb < nb) {
                 int kv_pos; uint16_t mask;
                 resolve_kv(i0 + bb, kv_pos, mask);
-                const size_t row_off = ((size_t)kv_pos * kQsaKVHeads + kvh) * 256 + (size_t)c_v8 * 32;
+                const size_t p_kv = qsa_phys_tok(cache, kv_pos);
+                const size_t row_off = (p_kv * kQsaKVHeads + kvh) * 256 + (size_t)c_v8 * 32;
                 uint32_t vec[8];
                 if (!is_v) {
                     ld_v8_u32(cache.k_fp8 + row_off, vec);
@@ -10679,7 +10721,8 @@ k_qsa_flash_union_fp8(const __nv_bfloat16* __restrict__ q_gate,      // [T, 16, 
                 if (bb < nb) {
                     int kv_pos; uint16_t mask;
                     resolve_kv(i0 + bb, kv_pos, mask);
-                    const size_t row_off = ((size_t)kv_pos * kQsaKVHeads + kvh) * 256 + (size_t)c_v8 * 32;
+                    const size_t p_kv = qsa_phys_tok(cache, kv_pos);
+                const size_t row_off = (p_kv * kQsaKVHeads + kvh) * 256 + (size_t)c_v8 * 32;
                     uint32_t kv[8], vv[8];
                     ld_v8_u32(cache.k_fp8 + row_off, kv);
                     ld_v8_u32(cache.v_fp8 + row_off, vv);
@@ -10688,7 +10731,7 @@ k_qsa_flash_union_fp8(const __nv_bfloat16* __restrict__ q_gate,      // [T, 16, 
 #pragma unroll
                     for (int j = 0; j < 8; ++j) vd[j] = vv[j];
                     if (c_v8 == 0) {
-                        const size_t sc_off = (size_t)kv_pos * kQsaKVHeads + kvh;
+                        const size_t sc_off = qsa_phys_tok(cache, kv_pos) * kQsaKVHeads + kvh;
                         sm_ksc[bb]  = __half2float(__ldg(cache.k_scale + sc_off));
                         sm_vsc[bb]  = __half2float(__ldg(cache.v_scale + sc_off));
                         sm_mask[bb] = mask;
@@ -11681,7 +11724,7 @@ k_qsa_flash_tcgen05_16x128(const __nv_bfloat16* __restrict__ q_gate,      // [T,
 #pragma unroll
             for (int it = 0; it < 4; ++it) {
                 const int gblk = __ldg(g_blocks + blk0 + it * 4 + blk_sub);
-                const size_t row_off = ((size_t)((gblk << 2) + tok_in_blk) * kQsaKVHeads + kvh) * 256 + (size_t)c32 * 32;
+                const size_t row_off = ((qsa_phys_tok(cache, gblk << 2) + tok_in_blk) * kQsaKVHeads + kvh) * 256 + (size_t)c32 * 32;
                 const int d0 = dst_base0 + it * 16 * 128;
                 const int d1 = dst_base1 + it * 16 * 128;
                 qsa_cp_async_ca16_fast(sk + d0, cache.k_fp8 + row_off);
@@ -11689,7 +11732,7 @@ k_qsa_flash_tcgen05_16x128(const __nv_bfloat16* __restrict__ q_gate,      // [T,
                 qsa_cp_async_ca16_fast(sv + d0, cache.v_fp8 + row_off);
                 qsa_cp_async_ca16_fast(sv + d1, cache.v_fp8 + row_off + 16);
                 if (is_sc_thr) {
-                    const size_t sc = (size_t)(gblk << 2) * kQsaKVHeads;
+                    const size_t sc = qsa_phys_tok(cache, gblk << 2) * kQsaKVHeads;
                     qsa_cp_async_ca16_fast(ks + (it * 16 + bb_sub) * 2, cache.k_scale + sc);
                     qsa_cp_async_ca16_fast(vs + (it * 16 + bb_sub) * 2, cache.v_scale + sc);
                 }
@@ -11733,13 +11776,14 @@ k_qsa_flash_tcgen05_16x128(const __nv_bfloat16* __restrict__ q_gate,      // [T,
                         }
                         mask = (uint16_t)mm;
                     }
-                    const size_t row_off = ((size_t)kv_pos * kQsaKVHeads + kvh) * 256 + (size_t)c32 * 32;
+                    const size_t p_kv = qsa_phys_tok(cache, kv_pos);
+                    const size_t row_off = (p_kv * kQsaKVHeads + kvh) * 256 + (size_t)c32 * 32;
                     cp_async_ca_16(sk + d0, cache.k_fp8 + row_off,      16);
                     cp_async_ca_16(sk + d1, cache.k_fp8 + row_off + 16, 16);
                     cp_async_ca_16(sv + d0, cache.v_fp8 + row_off,      16);
                     cp_async_ca_16(sv + d1, cache.v_fp8 + row_off + 16, 16);
                     if (c32 == 0) {
-                        const size_t sc_off = (size_t)kv_pos * kQsaKVHeads + kvh;
+                        const size_t sc_off = qsa_phys_tok(cache, kv_pos) * kQsaKVHeads + kvh;
                         ks[bb * 2 + kvh] = __ldg(cache.k_scale + sc_off);
                         vs[bb * 2 + kvh] = __ldg(cache.v_scale + sc_off);
                         msk[bb] = mask;
@@ -12688,14 +12732,14 @@ k_qsa_flash_tcgen05_g16_8w(const __nv_bfloat16* __restrict__ q_gate,      // [T,
             if (lane < 4) {
                 const int blk_l  = lane * 4 + w_loc;
                 const int gblk_s = __ldg(g_blocks + blk0 + blk_l);
-                const size_t sc  = (size_t)(gblk_s << 2) * kQsaKVHeads;
+                const size_t sc  = qsa_phys_tok(cache, gblk_s << 2) * kQsaKVHeads;
                 cp16(ks + blk_l * 8, cache.k_scale + sc);
                 cp16(vs + blk_l * 8, cache.v_scale + sc);
             }
 #pragma unroll
             for (int it = 0; it < 8; ++it) {
                 const int gblk = __ldg(g_blocks + blk0 + it * 2 + blk_sub);
-                const size_t row_off = ((size_t)((gblk << 2) + tok_in_blk) * kQsaKVHeads + kvh) * 256 + (size_t)c16 * 16;
+                const size_t row_off = ((qsa_phys_tok(cache, gblk << 2) + tok_in_blk) * kQsaKVHeads + kvh) * 256 + (size_t)c16 * 16;
                 const int dst = dst_base + it * 8 * 128;
                 cp16(sk + dst, cache.k_fp8 + row_off);
                 cp16(sv + dst, cache.v_fp8 + row_off);
@@ -12739,11 +12783,12 @@ k_qsa_flash_tcgen05_g16_8w(const __nv_bfloat16* __restrict__ q_gate,      // [T,
                         }
                         mask = (uint16_t)mm;
                     }
-                    const size_t row_off = ((size_t)kv_pos * kQsaKVHeads + kvh) * 256 + (size_t)c16 * 16;
+                    const size_t p_kv = qsa_phys_tok(cache, kv_pos);
+                    const size_t row_off = (p_kv * kQsaKVHeads + kvh) * 256 + (size_t)c16 * 16;
                     cp_async_ca_16(sk + dst, cache.k_fp8 + row_off, 16);
                     cp_async_ca_16(sv + dst, cache.v_fp8 + row_off, 16);
                     if (c16 == 0) {
-                        const size_t sc_off = (size_t)kv_pos * kQsaKVHeads + kvh;
+                        const size_t sc_off = qsa_phys_tok(cache, kv_pos) * kQsaKVHeads + kvh;
                         ks[bb * 2 + kvh] = __ldg(cache.k_scale + sc_off);
                         vs[bb * 2 + kvh] = __ldg(cache.v_scale + sc_off);
                         msk[bb] = mask;
@@ -12820,7 +12865,7 @@ k_qsa_flash_tcgen05_g16_8w(const __nv_bfloat16* __restrict__ q_gate,      // [T,
 #pragma unroll
                 for (int b = 0; b < 16; ++b) {
                     const int gblk = __ldg(g_blocks + blk0 + b);
-                    const size_t row_off = ((size_t)((gblk << 2) + r4) * kQsaKVHeads + kvh) * 256 + (size_t)c16_d * 16;
+                    const size_t row_off = ((qsa_phys_tok(cache, gblk << 2) + r4) * kQsaKVHeads + kvh) * 256 + (size_t)c16_d * 16;
                     const int dst = ((b & 1) ? dst_o : dst_e) + b * 4 * 128;
                     qsa_cp_async_cg16_fast(sb + dst, g_base + row_off);
                 }
@@ -12834,7 +12879,7 @@ k_qsa_flash_tcgen05_g16_8w(const __nv_bfloat16* __restrict__ q_gate,      // [T,
                 if (lane < 16) {
                     const int gblk = __ldg(g_blocks + blk0 + lane);
                     m_blk = __ldg(g_masks + blk0 + lane);
-                    const size_t sc = (size_t)(gblk << 2) * kQsaKVHeads;
+                    const size_t sc = qsa_phys_tok(cache, gblk << 2) * kQsaKVHeads;
                     const __half* kh = cache.k_scale + sc;
                     const __half* vh = cache.v_scale + sc;
 #pragma unroll
@@ -14376,7 +14421,7 @@ k_qsa_flash_tcgen05_g16_8w_k128(const __nv_bfloat16* __restrict__ q_gate,      /
 #pragma unroll
             for (int it = 0; it < 8; ++it) {
                 const int gblk = __ldg(g_blocks + blk0 + it * 4 + blk_sub);
-                const size_t row_off = ((size_t)((gblk << 2) + tok_in_blk) * kQsaKVHeads + kvh) * 256 + (size_t)c32 * 32;
+                const size_t row_off = ((qsa_phys_tok(cache, gblk << 2) + tok_in_blk) * kQsaKVHeads + kvh) * 256 + (size_t)c32 * 32;
                 const int d0 = dst_base0 + it * 16 * 128;
                 const int d1 = dst_base1 + it * 16 * 128;
                 qsa_cp_async_ca16_fast(sk + d0, cache.k_fp8 + row_off);
@@ -14384,7 +14429,7 @@ k_qsa_flash_tcgen05_g16_8w_k128(const __nv_bfloat16* __restrict__ q_gate,      /
                 qsa_cp_async_ca16_fast(sv + d0, cache.v_fp8 + row_off);
                 qsa_cp_async_ca16_fast(sv + d1, cache.v_fp8 + row_off + 16);
                 if (is_sc_thr) {
-                    const size_t sc = (size_t)(gblk << 2) * kQsaKVHeads;
+                    const size_t sc = qsa_phys_tok(cache, gblk << 2) * kQsaKVHeads;
                     qsa_cp_async_ca16_fast(ks + (it * 16 + bb_sub) * 2, cache.k_scale + sc);
                     qsa_cp_async_ca16_fast(vs + (it * 16 + bb_sub) * 2, cache.v_scale + sc);
                 }
@@ -14425,13 +14470,14 @@ k_qsa_flash_tcgen05_g16_8w_k128(const __nv_bfloat16* __restrict__ q_gate,      /
                         }
                         mask = (uint16_t)mm;
                     }
-                    const size_t row_off = ((size_t)kv_pos * kQsaKVHeads + kvh) * 256 + (size_t)c32 * 32;
+                    const size_t p_kv = qsa_phys_tok(cache, kv_pos);
+                    const size_t row_off = (p_kv * kQsaKVHeads + kvh) * 256 + (size_t)c32 * 32;
                     cp_async_ca_16(sk + d0, cache.k_fp8 + row_off,      16);
                     cp_async_ca_16(sk + d1, cache.k_fp8 + row_off + 16, 16);
                     cp_async_ca_16(sv + d0, cache.v_fp8 + row_off,      16);
                     cp_async_ca_16(sv + d1, cache.v_fp8 + row_off + 16, 16);
                     if (c32 == 0) {
-                        const size_t sc_off = (size_t)kv_pos * kQsaKVHeads + kvh;
+                        const size_t sc_off = qsa_phys_tok(cache, kv_pos) * kQsaKVHeads + kvh;
                         ks[bb * 2 + kvh] = __ldg(cache.k_scale + sc_off);
                         vs[bb * 2 + kvh] = __ldg(cache.v_scale + sc_off);
                         msk[bb] = mask;
@@ -15448,7 +15494,7 @@ k_qsa_flash_tcgen05_g16_16w(const __nv_bfloat16* __restrict__ q_gate,      // [T
 #pragma unroll
             for (int it = 0; it < 4; ++it) {
                 const int gblk = __ldg(g_blocks + blk0 + it * 4 + blk_sub);
-                const size_t row_off = ((size_t)((gblk << 2) + tok_in_blk) * kQsaKVHeads + kvh) * 256 + (size_t)c32 * 32;
+                const size_t row_off = ((qsa_phys_tok(cache, gblk << 2) + tok_in_blk) * kQsaKVHeads + kvh) * 256 + (size_t)c32 * 32;
                 const int d0 = dst_base0 + it * 16 * 128;
                 const int d1 = dst_base1 + it * 16 * 128;
                 qsa_cp_async_ca16_fast(sk + d0, cache.k_fp8 + row_off);
@@ -15456,7 +15502,7 @@ k_qsa_flash_tcgen05_g16_16w(const __nv_bfloat16* __restrict__ q_gate,      // [T
                 qsa_cp_async_ca16_fast(sv + d0, cache.v_fp8 + row_off);
                 qsa_cp_async_ca16_fast(sv + d1, cache.v_fp8 + row_off + 16);
                 if (is_sc_thr) {
-                    const size_t sc = (size_t)(gblk << 2) * kQsaKVHeads;
+                    const size_t sc = qsa_phys_tok(cache, gblk << 2) * kQsaKVHeads;
                     qsa_cp_async_ca16_fast(ks + (it * 16 + bb_sub) * 2, cache.k_scale + sc);
                     qsa_cp_async_ca16_fast(vs + (it * 16 + bb_sub) * 2, cache.v_scale + sc);
                 }
@@ -15500,13 +15546,14 @@ k_qsa_flash_tcgen05_g16_16w(const __nv_bfloat16* __restrict__ q_gate,      // [T
                         }
                         mask = (uint16_t)mm;
                     }
-                    const size_t row_off = ((size_t)kv_pos * kQsaKVHeads + kvh) * 256 + (size_t)c32 * 32;
+                    const size_t p_kv = qsa_phys_tok(cache, kv_pos);
+                    const size_t row_off = (p_kv * kQsaKVHeads + kvh) * 256 + (size_t)c32 * 32;
                     cp_async_ca_16(sk + d0, cache.k_fp8 + row_off,      16);
                     cp_async_ca_16(sk + d1, cache.k_fp8 + row_off + 16, 16);
                     cp_async_ca_16(sv + d0, cache.v_fp8 + row_off,      16);
                     cp_async_ca_16(sv + d1, cache.v_fp8 + row_off + 16, 16);
                     if (c32 == 0) {
-                        const size_t sc_off = (size_t)kv_pos * kQsaKVHeads + kvh;
+                        const size_t sc_off = qsa_phys_tok(cache, kv_pos) * kQsaKVHeads + kvh;
                         ks[bb * 2 + kvh] = __ldg(cache.k_scale + sc_off);
                         vs[bb * 2 + kvh] = __ldg(cache.v_scale + sc_off);
                         msk[bb] = mask;
@@ -16846,8 +16893,8 @@ k_qsa_flash_tcgen05_g16(const __nv_bfloat16* __restrict__ q_gate,      // [T, 16
             if (ltid < 2) {
                 qsa_cp_async_ca16_fast(msk + ltid * 8, g_masks + blk0 + ltid * 8);
             }
-            const size_t row_off0 = ((size_t)((gblk0 << 2) + tok_in_blk) * kQsaKVHeads + kvh) * 256 + (size_t)c32 * 32;
-            const size_t row_off1 = ((size_t)((gblk1 << 2) + tok_in_blk) * kQsaKVHeads + kvh) * 256 + (size_t)c32 * 32;
+            const size_t row_off0 = ((qsa_phys_tok(cache, gblk0 << 2) + tok_in_blk) * kQsaKVHeads + kvh) * 256 + (size_t)c32 * 32;
+            const size_t row_off1 = ((qsa_phys_tok(cache, gblk1 << 2) + tok_in_blk) * kQsaKVHeads + kvh) * 256 + (size_t)c32 * 32;
             qsa_cp_async_ca16_fast(sk + dst_off0_a, cache.k_fp8 + row_off0);
             qsa_cp_async_ca16_fast(sk + dst_off1_a, cache.k_fp8 + row_off0 + 16);
             qsa_cp_async_ca16_fast(sv + dst_off0_a, cache.v_fp8 + row_off0);
@@ -16857,8 +16904,8 @@ k_qsa_flash_tcgen05_g16(const __nv_bfloat16* __restrict__ q_gate,      // [T, 16
             qsa_cp_async_ca16_fast(sv + dst_off0_b, cache.v_fp8 + row_off1);
             qsa_cp_async_ca16_fast(sv + dst_off1_b, cache.v_fp8 + row_off1 + 16);
             if (is_sc_thr) {
-                const size_t sc0 = (size_t)(gblk0 << 2) * kQsaKVHeads;
-                const size_t sc1 = (size_t)(gblk1 << 2) * kQsaKVHeads;
+                const size_t sc0 = qsa_phys_tok(cache, gblk0 << 2) * kQsaKVHeads;
+                const size_t sc1 = qsa_phys_tok(cache, gblk1 << 2) * kQsaKVHeads;
                 qsa_cp_async_ca16_fast(ks + bb_sub * 2,        cache.k_scale + sc0);
                 qsa_cp_async_ca16_fast(vs + bb_sub * 2,        cache.v_scale + sc0);
                 qsa_cp_async_ca16_fast(ks + (bb_sub + 32) * 2, cache.k_scale + sc1);
@@ -16903,13 +16950,14 @@ k_qsa_flash_tcgen05_g16(const __nv_bfloat16* __restrict__ q_gate,      // [T, 16
                         }
                         mask = (uint16_t)mm;
                     }
-                    const size_t row_off = ((size_t)kv_pos * kQsaKVHeads + kvh) * 256 + (size_t)c32 * 32;
+                    const size_t p_kv = qsa_phys_tok(cache, kv_pos);
+                    const size_t row_off = (p_kv * kQsaKVHeads + kvh) * 256 + (size_t)c32 * 32;
                     cp_async_ca_16(sk + off0, cache.k_fp8 + row_off,      16);
                     cp_async_ca_16(sk + off1, cache.k_fp8 + row_off + 16, 16);
                     cp_async_ca_16(sv + off0, cache.v_fp8 + row_off,      16);
                     cp_async_ca_16(sv + off1, cache.v_fp8 + row_off + 16, 16);
                     if (c32 == 0) {
-                        const size_t sc_off = (size_t)kv_pos * kQsaKVHeads + kvh;
+                        const size_t sc_off = qsa_phys_tok(cache, kv_pos) * kQsaKVHeads + kvh;
                         ks[bb * 2 + kvh] = __ldg(cache.k_scale + sc_off);
                         vs[bb * 2 + kvh] = __ldg(cache.v_scale + sc_off);
                         msk[bb] = mask;
@@ -18274,7 +18322,8 @@ k_qsa_flash_g1_fp8(const __nv_bfloat16* __restrict__ q_gate,      // [T, 16, 512
                 if (!is_sparse) kv_pos = i;
                 else if (i < kIdxBudget) kv_pos = (__ldg(my_topk + (i >> 2)) << 2) + (i & 3);
                 else kv_pos = tail_start + (i - kIdxBudget);
-                const size_t row_off = ((size_t)kv_pos * kQsaKVHeads + kvh) * 256 + (size_t)c_v8 * 32;
+                const size_t p_kv = qsa_phys_tok(cache, kv_pos);
+                const size_t row_off = (p_kv * kQsaKVHeads + kvh) * 256 + (size_t)c_v8 * 32;
                 uint32_t kv[8], vv[8];
                 ld_v8_u32(cache.k_fp8 + row_off, kv);
                 ld_v8_u32(cache.v_fp8 + row_off, vv);
@@ -18283,7 +18332,7 @@ k_qsa_flash_g1_fp8(const __nv_bfloat16* __restrict__ q_gate,      // [T, 16, 512
 #pragma unroll
                 for (int j = 0; j < 8; ++j) vd[j] = vv[j];
                 if (c_v8 == 0) {
-                    const size_t sc_off = (size_t)kv_pos * kQsaKVHeads + kvh;
+                    const size_t sc_off = qsa_phys_tok(cache, kv_pos) * kQsaKVHeads + kvh;
                     sm_ksc[bb] = __half2float(__ldg(cache.k_scale + sc_off));
                     sm_vsc[bb] = __half2float(__ldg(cache.v_scale + sc_off));
                 }
@@ -18849,7 +18898,7 @@ bool run_qsa_sparse_union128(const __nv_bfloat16* q_gate,
 // ============================================================================
 // 6. Static-CUDA-Graph-Safe 3D-Grid Batched QSA Kernels (1 launch across B slots!)
 // ============================================================================
-constexpr size_t kQsaIdxScoreSlotFloats = (size_t)kDfBlock * 65536ull; // 2 MiB/slot (max_ctx=262144 -> 65536 groups)
+constexpr size_t kQsaIdxScoreSlotFloats = (size_t)kDfBlock * 131072ull; // 4 MiB/slot (supports up to max_ctx=524288 -> 131072 groups)
 constexpr size_t kQsaUnionSlotBytes     = 32768ull;                    // 32 KiB/slot (16K blocks + 4K masks + 4B cnt)
 
 __global__ void k_qsa_prep_fused_smallt_batch(__nv_bfloat16* q_gate,
@@ -18909,7 +18958,7 @@ __global__ void k_qsa_prep_fused_smallt_batch(__nv_bfloat16* q_gate,
                 __syncthreads();
                 if (d < 128) sm_mean[d] = m * sm_red[0] * wn;
                 __syncthreads();
-                __nv_bfloat16* dst = cache.idx_k_comp + (size_t)g * 128;
+                __nv_bfloat16* dst = cache.idx_k_comp + qsa_phys_grp(cache, g) * 128;
                 if (d < 32) {
                     float x0 = sm_mean[d], x1 = sm_mean[d + 32];
                     apply_rope64_pair(x0, x1, g_pos + rdelta, d);
@@ -18981,7 +19030,8 @@ __global__ void k_qsa_prep_fused_smallt_batch(__nv_bfloat16* q_gate,
         }
         __syncthreads();
         float k_final = sm_k[d];
-        const size_t slot_off = ((size_t)pos * kQsaKVHeads + h) * 256 + d;
+        const size_t p_pos = qsa_phys_tok(cache, pos);
+        const size_t slot_off = (p_pos * kQsaKVHeads + h) * 256 + d;
         if (cache.kv_dtype == KvDType::BF16) {
             cache.k_bf16[slot_off] = f32_to_bf16(k_final);
             cache.v_bf16[slot_off] = f32_to_bf16(vv);
@@ -18997,8 +19047,8 @@ __global__ void k_qsa_prep_fused_smallt_batch(__nv_bfloat16* q_gate,
                     float sk = (ak > 1e-12f) ? (ak / 448.0f) : 1.0f;
                     float sv = (av > 1e-12f) ? (av / 448.0f) : 1.0f;
                     sm_mk[0] = sk; sm_mv[0] = sv;
-                    cache.k_scale[(size_t)pos * kQsaKVHeads + h] = __float2half(sk);
-                    cache.v_scale[(size_t)pos * kQsaKVHeads + h] = __float2half(sv);
+                    cache.k_scale[p_pos * kQsaKVHeads + h] = __float2half(sk);
+                    cache.v_scale[p_pos * kQsaKVHeads + h] = __float2half(sv);
                 }
             }
             __syncthreads();
@@ -19046,9 +19096,9 @@ __global__ void k_qsa_idx_score_t1_batch_v8(const __nv_bfloat16* iqk,
     if (max_groups <= kIdxTopBlocks) return;
     pdl_wait();
     const __nv_bfloat16* iqk_b      = iqk + (size_t)b * kIdxProjDim;
-    const __nv_bfloat16* idx_k_comp = meta->qsa_cache[qi][b].idx_k_comp;
+    const QsaLayerCache& qc = meta->qsa_cache[qi][b];
     float* scores_buf = scores_base + (size_t)b * kQsaIdxScoreSlotFloats;
-    qsa_idx_score_t1_v8_body(iqk_b, idx_k_comp, scores_buf, max_groups);
+    qsa_idx_score_t1_v8_body(iqk_b, qc.idx_k_comp, qc.kv_page_table, scores_buf, max_groups);
 }
 
 __global__ void k_qsa_idx_topk_smallt_batch_v2(const float* scores_base,
@@ -19079,6 +19129,7 @@ __global__ void k_qsa_idx_score_t1_batch(const __nv_bfloat16* __restrict__ iqk,
 
     const __nv_bfloat16* iqk_b      = iqk + (size_t)b * kIdxProjDim;
     const __nv_bfloat16* idx_k_comp = meta->qsa_cache[qi][b].idx_k_comp;
+    const int32_t* kv_pt            = meta->qsa_cache[qi][b].kv_page_table;
     float* scores_buf = scores_base + (size_t)b * kQsaIdxScoreSlotFloats;
 
     __shared__ float sm_q[4][128];
@@ -19092,7 +19143,7 @@ __global__ void k_qsa_idx_score_t1_batch(const __nv_bfloat16* __restrict__ iqk,
     const uint32_t hw_mask = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
 
     for (int g = hg_id; g < max_groups; g += stride) {
-        const uint4 kv = __ldg(reinterpret_cast<const uint4*>(idx_k_comp + (size_t)g * 128) + hl);
+        const uint4 kv = __ldg(reinterpret_cast<const uint4*>(idx_k_comp + qsa_pt_grp(kv_pt, g) * 128) + hl);
         const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
         const float2 kf0 = __bfloat1622float2(kp[0]), kf1 = __bfloat1622float2(kp[1]);
         const float2 kf2 = __bfloat1622float2(kp[2]), kf3 = __bfloat1622float2(kp[3]);
@@ -19123,9 +19174,9 @@ __global__ void k_qsa_idx_score_smallt_mma_batch(const __nv_bfloat16* __restrict
     pdl_wait();
     const int row_stride = (max_groups + 7) & ~7;
     const __nv_bfloat16* iqk_b      = iqk + (size_t)b * blk * kIdxProjDim;
-    const __nv_bfloat16* idx_k_comp = meta->qsa_cache[qi][b].idx_k_comp;
+    const QsaLayerCache& qc = meta->qsa_cache[qi][b];
     float* scores_buf = scores_base + (size_t)b * kQsaIdxScoreSlotFloats;
-    qsa_idx_score_smallt_v8_body<4>(iqk_b, idx_k_comp, scores_buf, max_groups, row_stride, blk);
+    qsa_idx_score_smallt_v8_body<4>(iqk_b, qc.idx_k_comp, qc.kv_page_table, scores_buf, max_groups, row_stride, blk);
 }
 
 __global__ void k_qsa_idx_topk_smallt_batch(const float* __restrict__ scores_base,
@@ -19655,7 +19706,7 @@ __global__ void k_qsa_commit_tail_batch(const BatchStepMeta* __restrict__ meta, 
 //   - Path-specific newly-completed compressed indexer groups (<= 2 per node) are scored per-branch!
 //   - Winning accepted path commit copies K/V into cache & updates idx_k_comp + idx_k_tail bit-exactly!
 // ============================================================================
-constexpr size_t kQsaTreeScoreSlotFloats = (size_t)kMaxTreeNodes * 65536ull; // 4 MiB/slot (max_ctx=262144)
+constexpr size_t kQsaTreeScoreSlotFloats = (size_t)kMaxTreeNodes * 131072ull; // 8 MiB/slot (supports up to max_ctx=524288 -> 131072 groups)
 constexpr size_t kQsaTreeUnionSlotBytes  = 65536ull; // 32K blocks + 16K u16 masks + cnt + 16B tree_grp_sel
 constexpr int    kTreeUnionHash          = 16384;    // 2x headroom for worst-case 16*512=8192 unique blocks!
 constexpr int    kTreeUnionMask          = kTreeUnionHash - 1;
@@ -19888,7 +19939,7 @@ __global__ void k_qsa_idx_score_tree_mma_batch(const __nv_bfloat16* __restrict__
     const QsaTreeKvBuf   tkv        = meta->qsa_tree_kv[qi];
     float* scores_buf = scores_base + (size_t)b * kQsaTreeScoreSlotFloats;
 
-    qsa_idx_score_smallt_v8_body<MAX_MT>(iqk_b, idx_k_comp, scores_buf, n_past_g, row_stride, blk);
+    qsa_idx_score_smallt_v8_body<MAX_MT>(iqk_b, idx_k_comp, meta->qsa_cache[qi][b].kv_page_table, scores_buf, n_past_g, row_stride, blk);
 
     // Block 0 scores the 0..4 path-specific newly-completed groups g in [n_past_g .. max_g - 1]
     if (blockIdx.x == 0 && max_g > n_past_g) {
@@ -20395,8 +20446,9 @@ __global__ void k_qsa_commit_tree_batch(const BatchStepMeta* __restrict__ meta,
         const int src_node = b * verify_blk + (int)meta->commit_path[b][k];
         const int dst_pos  = pos0 + k;
         for (int h = 0; h < kQsaKVHeads; ++h) {
+            const size_t p_dst   = qsa_phys_tok(cache, dst_pos);
             const size_t src_off = ((size_t)src_node * kQsaKVHeads + h) * 256 + d;
-            const size_t dst_off = ((size_t)dst_pos  * kQsaKVHeads + h) * 256 + d;
+            const size_t dst_off = (p_dst * kQsaKVHeads + h) * 256 + d;
             if (cache.kv_dtype == KvDType::BF16) {
                 cache.k_bf16[dst_off] = tkv.k_bf16[src_off];
                 cache.v_bf16[dst_off] = tkv.v_bf16[src_off];
@@ -20404,8 +20456,8 @@ __global__ void k_qsa_commit_tree_batch(const BatchStepMeta* __restrict__ meta,
                 cache.k_fp8[dst_off] = tkv.k_fp8[src_off];
                 cache.v_fp8[dst_off] = tkv.v_fp8[src_off];
                 if (d == 0) {
-                    cache.k_scale[(size_t)dst_pos * kQsaKVHeads + h] = tkv.k_scale[(size_t)src_node * kQsaKVHeads + h];
-                    cache.v_scale[(size_t)dst_pos * kQsaKVHeads + h] = tkv.v_scale[(size_t)src_node * kQsaKVHeads + h];
+                    cache.k_scale[p_dst * kQsaKVHeads + h] = tkv.k_scale[(size_t)src_node * kQsaKVHeads + h];
+                    cache.v_scale[p_dst * kQsaKVHeads + h] = tkv.v_scale[(size_t)src_node * kQsaKVHeads + h];
                 }
             }
         }
@@ -20444,7 +20496,7 @@ __global__ void k_qsa_commit_tree_batch(const BatchStepMeta* __restrict__ meta,
             __syncthreads();
             if (d < 128) sm_mean[d] = m * sm_red[0] * wn;
             __syncthreads();
-            __nv_bfloat16* dst = cache.idx_k_comp + (size_t)g * 128;
+            __nv_bfloat16* dst = cache.idx_k_comp + qsa_phys_grp(cache, g) * 128;
             if (d < 32) {
                 float x0 = sm_mean[d], x1 = sm_mean[d + 32];
                 apply_rope64_pair(x0, x1, g_pos + rdelta, d);
@@ -20560,18 +20612,9 @@ void qsa_forward(cublasHandle_t cublas,
             q_need_sc = dense_linear(cublas, w.q_proj, x_in, scratch_qgate, T, fp8_scratch, stream, false, true, in_precomputed_amax, pad16_ws);
             __nv_bfloat16* w_cat = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(fp8_scratch) + (128ull << 20));
             merged_kviqk_out     = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(fp8_scratch) + (136ull << 20));
-            bool conv_kviqk = true;
-            if (peak_cfg.expand && T >= 512) {
-                auto& sp = g_expanded_kviqk[w.k_proj.fp8];
-                conv_kviqk = !sp.ptr;
-                if (conv_kviqk) sp.alloc(static_cast<size_t>(kMergedKviqkN) * kHidden * 2);
-                w_cat = sp.as<__nv_bfloat16>();
-            }
-            if (conv_kviqk) {
-                fp8_dequant_to_bf16(w.k_proj.fp8,      w.k_proj.row_scale,      w_cat + (size_t)0 * kHidden,                 kQsaKVDim,   kHidden, stream);
-                fp8_dequant_to_bf16(w.v_proj.fp8,      w.v_proj.row_scale,      w_cat + (size_t)kQsaKVDim * kHidden,         kQsaKVDim,   kHidden, stream);
-                fp8_dequant_to_bf16(w.idx_qk_proj.fp8, w.idx_qk_proj.row_scale, w_cat + (size_t)(2 * kQsaKVDim) * kHidden,   kIdxProjDim, kHidden, stream);
-            }
+            fp8_dequant_to_bf16(w.k_proj.fp8,      w.k_proj.row_scale,      w_cat + (size_t)0 * kHidden,                 kQsaKVDim,   kHidden, stream);
+            fp8_dequant_to_bf16(w.v_proj.fp8,      w.v_proj.row_scale,      w_cat + (size_t)kQsaKVDim * kHidden,         kQsaKVDim,   kHidden, stream);
+            fp8_dequant_to_bf16(w.idx_qk_proj.fp8, w.idx_qk_proj.row_scale, w_cat + (size_t)(2 * kQsaKVDim) * kHidden,   kIdxProjDim, kHidden, stream);
             const int T_pad16 = (T + 15) & ~15;
             if ((T & 15) == 0 || (pad16_ws && (136ull << 20) + (size_t)T_pad16 * kMergedKviqkN * 2 <= kFp8ScratchBytes)) {
                 lt_bf16_gemm_bf16out(w_cat, x_in, merged_kviqk_out, T_pad16, kMergedKviqkN, kHidden, stream);
@@ -20679,7 +20722,7 @@ void qsa_forward(cublasHandle_t cublas,
     qm0();
     run_qsa_indexer_topk(cublas, scratch_iqk, cache.idx_k_comp,
                          scratch_idx_buf, scratch_idx_bytes,
-                         scratch_topk_groups, pos_start, T, stream, d_pos_start, false, cache.max_ctx >> 2);
+                         scratch_topk_groups, pos_start, T, stream, d_pos_start, false, cache.max_ctx >> 2, cache.kv_page_table);
     qm1(q_idx_ms);
     if (do_idx_sp) {
         cudaEventRecord(ie1, stream); cudaEventSynchronize(ie1);
@@ -20789,7 +20832,7 @@ void qsa_forward_batch(cublasHandle_t cublas,
 
         run_qsa_indexer_topk(cublas, iqk_b, cache.idx_k_comp,
                              scratch_idx_buf, scratch_idx_bytes,
-                             scratch_topk_groups, pos0, blk, stream, nullptr);
+                             scratch_topk_groups, pos0, blk, stream, nullptr, false, 0, cache.kv_page_table);
 
         run_qsa_smallt_attn(qg_b, cache, scratch_topk_groups, scratch_idx_buf,
                             scratch_split_o, scratch_split_ml, attn_b, pos0, blk, stream, nullptr);
@@ -21582,18 +21625,9 @@ void qsa_forward_varlen(cublasHandle_t cublas,
             q_need_sc = dense_linear(cublas, w.q_proj, x_in, scratch_qgate, T_tot, fp8_scratch, stream, false, true, in_precomputed_amax, pad16_ws);
             __nv_bfloat16* w_cat = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(fp8_scratch) + (128ull << 20));
             merged_kviqk_out     = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(fp8_scratch) + (136ull << 20));
-            bool conv_kviqk = true;
-            if (peak_cfg.expand && T_tot >= 512) {
-                auto& sp = g_expanded_kviqk[w.k_proj.fp8];
-                conv_kviqk = !sp.ptr;
-                if (conv_kviqk) sp.alloc(static_cast<size_t>(kMergedKviqkN) * kHidden * 2);
-                w_cat = sp.as<__nv_bfloat16>();
-            }
-            if (conv_kviqk) {
-                fp8_dequant_to_bf16(w.k_proj.fp8,      w.k_proj.row_scale,      w_cat + (size_t)0 * kHidden,                 kQsaKVDim,   kHidden, stream);
-                fp8_dequant_to_bf16(w.v_proj.fp8,      w.v_proj.row_scale,      w_cat + (size_t)kQsaKVDim * kHidden,         kQsaKVDim,   kHidden, stream);
-                fp8_dequant_to_bf16(w.idx_qk_proj.fp8, w.idx_qk_proj.row_scale, w_cat + (size_t)(2 * kQsaKVDim) * kHidden,   kIdxProjDim, kHidden, stream);
-            }
+            fp8_dequant_to_bf16(w.k_proj.fp8,      w.k_proj.row_scale,      w_cat + (size_t)0 * kHidden,                 kQsaKVDim,   kHidden, stream);
+            fp8_dequant_to_bf16(w.v_proj.fp8,      w.v_proj.row_scale,      w_cat + (size_t)kQsaKVDim * kHidden,         kQsaKVDim,   kHidden, stream);
+            fp8_dequant_to_bf16(w.idx_qk_proj.fp8, w.idx_qk_proj.row_scale, w_cat + (size_t)(2 * kQsaKVDim) * kHidden,   kIdxProjDim, kHidden, stream);
             const int T_pad16 = (T_tot + 15) & ~15;
             if ((T_tot & 15) == 0 || pad16_ws) {
                 lt_bf16_gemm_bf16out(w_cat, x_in, merged_kviqk_out, T_pad16, kMergedKviqkN, kHidden, stream);
@@ -21776,7 +21810,7 @@ void qsa_forward_varlen(cublasHandle_t cublas,
         }
         run_qsa_indexer_topk(cublas, iqk_p, pf.cache.idx_k_comp,
                              scratch_idx_buf, scratch_idx_bytes,
-                             tk_p, pf.pos_start, pf.len, stream, nullptr, false, pf.cache.max_ctx >> 2);
+                             tk_p, pf.pos_start, pf.len, stream, nullptr, false, pf.cache.max_ctx >> 2, pf.cache.kv_page_table);
     }
 
     // ========================================================================

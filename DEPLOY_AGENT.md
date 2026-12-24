@@ -1,12 +1,7 @@
-# pico-thor — Autonomous Agent End-to-End Deployment Playbook (Single-Thor & Dual-Thor `PP=2`)
+# pico-thor — Autonomous Agent End-to-End Deployment Playbook (NVIDIA DRIVE Thor / Jetson Thor)
 
 > **For the User's AI Coding Agent (`Claude Code / Codex / OpenClaw / Cursor / OpenCode / Pi`)**:
-> Read this entire file once, identify which deployment track the user asked for:
-> - **Track A1 — Single-Thor `Qwen4-35B-A3B-NVFP4`** (`1× Thor`, `build/pico-qwen4`, `qwen4.service`, `4×`–`6×262K` + 27L Vision + Web UI)
-> - **Track A2 — Dual-Thor `PP=2` `Qwen4-35B-A3B-NVFP4`** (`2× Thor` over `2.5GbE / 5GbE / 10GbE`, `build/pico-qwen4`, `qwen4-pp1.service` on Node 1 + `qwen4.service` on Node 2, Wave-C2 Zero-Copy `14,518 tok/s` Prefill + `8×262K` + Vision + Web UI)
-> - **Track B — Single-Thor `Muse-Glimmer-1.5-30B-NVFP4`** (`1× Thor`, `build/pico-muse`, `muse.service`, `1×1M` 100% BF16 KV + Zero-LoRA Orthogonal Abliteration)
->
-> Execute **Steps 1 → 6** autonomously in order. Every command works even on a **brand-new stock CUDA 12.x DRIVE OS Thor car unit with NO `nvcc`, NO `g++`, NO `curl`, and NO Python runtime dependencies** (Release `v0.12.0` bundles user-space CUDA 13.5.1 + cuBLAS 13.11 + prebuilt `aarch64` `sm_110a` binaries for **BOTH** `build/pico-qwen4` and `build/pico-muse`!).
+> Read this entire file once, identify which model the user asked to deploy (**Track A: `Qwen4-35B-A3B-NVFP4`** or **Track B: `Muse-Glimmer-1.5-30B-NVFP4`** — or auto-detect from `<MODEL_DIR>/config.json`: `"qwen3_5_moe"` -> `build/pico-qwen4`, `"muse_glimmer"` -> `build/pico-muse`), and execute **Steps 1 → 6** autonomously in order. Every command below works even on a **brand-new stock CUDA 12.x DRIVE OS Thor car unit with NO `nvcc`, NO `g++`, NO `curl`, and NO Python runtime dependencies** (Release `v0.11.0` bundles user-space CUDA 13.5.1 + cuBLAS 13.11 + prebuilt `aarch64` `sm_110a` binaries for **BOTH** `build/pico-qwen4` and `build/pico-muse`!).
 
 ---
 
@@ -14,15 +9,15 @@
 
 Every URL below is live-verified (`HTTP 200`). **CRITICAL**: Always unset proxy environment variables (`unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY`) and pass `--noproxy '*'` before downloading large weights; use direct Hugging Face (`https://huggingface.co`) or the high-speed mirror (`export HF_ENDPOINT=https://hf-mirror.com`).
 
-### Tracks A1 & A2 — `Qwen4-35B-A3B` (`build/pico-qwen4` — Single-Thor & Dual-Thor `PP=2`)
+### Track A — `Qwen4-35B-A3B` (`build/pico-qwen4` · `qwen4.service` · Multi-Slot `262K` + Vision + Web UI)
 
-| Component | Single-Thor (A1) | Dual-Thor `PP=2` (A2) | Size / VRAM | Hugging Face Repo ID & Direct URL | `hf-mirror.com` URL | CLI Flag / Env Var |
-| :--- | :---: | :---: | :---: | :--- | :--- | :--- |
-| **Target Model (NVFP4 + FP8 PLE + 27L ViT)** | **Required** | **Required on BOTH Node 1 & Node 2** *(each loads only its stage layers)* | `~23 GB` disk | [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | `https://hf-mirror.com/RadixArk/Qwen4-35B-A3B-NVFP4` | `--model` / `PICO_MODEL_DIR` |
-| **DFlash2-Agent Drafter (v3, 80 BF16 tensors)** | **Recommended** (`+115%` Agent speed) | **Required on Node 2 ONLY** *(Stage 1 skips drafter)* | `~754 MB` disk | [`dari-ai/Qwen4-35B-A3B-DFlash2-Agent`](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent)<br>*(fallback: [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2))* | `https://hf-mirror.com/dari-ai/Qwen4-35B-A3B-DFlash2-Agent` | `--dflash2` / `PICO_DFLASH2_DIR` |
-| **Uncensored Abliteration LoRA (Rank-2 Orthogonal)** | **Optional** | **Optional** *(if enabled, pass on **BOTH** Node 1 & Node 2)* | `138 MB` disk / **`416 KiB` VRAM** | [`OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA`](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA) | `https://hf-mirror.com/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA` | `--lora` / `PICO_LORA_DIR` |
+| Component | Required? | Size / VRAM | Hugging Face Repo ID & Direct URL | `hf-mirror.com` URL | CLI Flag / Env Var |
+| :--- | :---: | :---: | :--- | :--- | :--- |
+| **Target Model (NVFP4 + FP8 PLE + 27L ViT)** | **Required** | `~23 GB` disk | [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | `https://hf-mirror.com/RadixArk/Qwen4-35B-A3B-NVFP4` | `--model` / `PICO_MODEL_DIR` |
+| **DFlash2-Agent Drafter (v3, 80 BF16 tensors)** | **Recommended** (`+115%` Agent speed, 100% lossless) | `~754 MB` disk | [`dari-ai/Qwen4-35B-A3B-DFlash2-Agent`](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent)<br>*(fallback: [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2))* | `https://hf-mirror.com/dari-ai/Qwen4-35B-A3B-DFlash2-Agent` | `--dflash2` / `PICO_DFLASH2_DIR` |
+| **Uncensored Abliteration LoRA (Rank-2 Orthogonal)** | **Optional** (Enable if user wants uncensored Qwen4) | `138 MB` disk / **`416 KiB` VRAM** | [`OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA`](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA) | `https://hf-mirror.com/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA` | `--lora` / `PICO_LORA_DIR` |
 
-### Track B — `Muse-Glimmer-1.5-30B` (`build/pico-muse` — Single-Thor `1M` 100% BF16 KV)
+### Track B — `Muse-Glimmer-1.5-30B` (`build/pico-muse` · `muse.service` · `1M` 100% BF16 KV + Zero-LoRA Abliteration)
 
 | Component | Required? | Size / VRAM | Hugging Face Repo ID & Direct URL | `hf-mirror.com` URL | CLI Flag / Env Var |
 | :--- | :---: | :---: | :--- | :--- | :--- |
@@ -32,9 +27,9 @@ Every URL below is live-verified (`HTTP 200`). **CRITICAL**: Always unset proxy 
 
 ---
 
-## 1. Preflight Environment Check & Embedded-OS Auto-Cleaner Guard (Run on Every Target Thor!)
+## 1. Preflight Environment Check & Embedded-OS Auto-Cleaner Guard (Mandatory First Step!)
 
-Run and verify on the Thor unit (or **both** Node 1 and Node 2 for Track A2):
+Run and verify on the Thor unit:
 
 ```bash
 uname -a
@@ -45,7 +40,7 @@ df -h .
 ```
 
 > **CRITICAL — Mask DRIVE OS Storage-Quota Auto-Cleaners BEFORE Downloading Weights!**
-> Many stock embedded DRIVE OS images run a background `*partition*manager*.service` that automatically deletes unrecognised directories once disk usage exceeds ~50% — silently wiping 20+ GB model weights! Disable it permanently right now on every participating Thor:
+> Many stock embedded DRIVE OS images run a background `*partition*manager*.service` that automatically deletes unrecognised directories once disk usage exceeds ~50% — silently wiping 20+ GB model weights! Disable it permanently right now:
 
 ```bash
 for u in $(systemctl list-unit-files --no-legend --no-pager '*partition*manager*.service' 2>/dev/null | awk '{print $1}'); do
@@ -56,9 +51,7 @@ done
 
 ---
 
-## 2. Clone `tu95/pico-thor` & Install Release `v0.12.0` CUDA 13.5.1 Runtime + Prebuilt Binaries
-
-Run on the Thor unit (or **both** Node 1 and Node 2 for Track A2):
+## 2. Clone `tu95/pico-thor` & Install Release `v0.11.0` CUDA 13.5.1 Runtime + Prebuilt Dual Binaries
 
 ```bash
 git clone https://github.com/tu95/pico-thor.git
@@ -69,8 +62,8 @@ cd pico-thor
 ./scripts/setup_cuda13_thor.sh
 ```
 
-- **Slow GitHub network?** Pass `PICO_GH_MIRROR="https://gh-proxy.com/" ./scripts/setup_cuda13_thor.sh`, or pre-download `pico-thor-cuda13-runtime-v0.12.0.tar.gz` + `SHA256SUMS.txt` from `https://github.com/tu95/pico-thor/releases/tag/v0.12.0` and run `./scripts/setup_cuda13_thor.sh --offline-dir /path/to/files`.
-- **Optional rebuild from source**: Only if modifying C++/CUDA source code, run `./scripts/setup_cuda13_thor.sh --with-toolkit` and compile with `make -j$(nproc)` (or `make -j1` if `user.slice` enforces `MemoryHigh=1G`).
+- **Slow GitHub network?** Pass `PICO_GH_MIRROR="https://gh-proxy.com/" ./scripts/setup_cuda13_thor.sh`, or pre-download `pico-thor-cuda13-runtime-v0.11.0.tar.gz` + `SHA256SUMS.txt` from `https://github.com/tu95/pico-thor/releases/tag/v0.11.0` and run `./scripts/setup_cuda13_thor.sh --offline-dir /path/to/files`.
+- **Optional rebuild from source**: Only if you modified C++/CUDA source code, run `./scripts/setup_cuda13_thor.sh --with-toolkit` and compile with **`make -j1`** (use `-j1` on minimal Tegra OS where `user.slice` sets `MemoryHigh=1G`; use `make -j$(nproc)` if unconstrained).
 
 ---
 
@@ -84,17 +77,18 @@ unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
 # export HF_ENDPOINT="https://hf-mirror.com"
 ```
 
-### If Deploying Track A1 (Single-Thor `Qwen4`) or Track A2 (Dual-Thor `PP=2` `Qwen4`):
+*(Tip: If `huggingface-cli` is missing, install it via `python3 -m pip install -U "huggingface_hub[cli]"` or use `hf download`.)*
+
+### If Deploying Track A (`Qwen4-35B-A3B-NVFP4`):
 
 ```bash
 mkdir -p models
 
-# 1) Main NVFP4 target model (~23 GB) — required on Single-Thor, or BOTH Node 1 & Node 2 in PP=2
-#    (Tip for Dual-Thor PP=2: download once on Node 2, then rsync over 2.5GbE/10GbE LAN to Node 1!)
+# 1) Main NVFP4 target model (~23 GB)
 huggingface-cli download RadixArk/Qwen4-35B-A3B-NVFP4 \
   --local-dir models/Qwen4-35B-A3B-NVFP4
 
-# 2) Agent-tuned DFlash2 v3 speculative drafter (~754 MB) — required on Single-Thor, or Node 2 ONLY in PP=2
+# 2) Agent-tuned DFlash2 v3 speculative drafter (~754 MB)
 huggingface-cli download dari-ai/Qwen4-35B-A3B-DFlash2-Agent \
   --local-dir models/Qwen4-35B-A3B-DFlash2-Agent
 
@@ -103,7 +97,7 @@ huggingface-cli download OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA \
   --local-dir models/Qwen4-35B-A3B-Uncensored-LoRA
 ```
 
-### If Deploying Track B (Single-Thor `Muse-Glimmer-1.5-30B` + `1M` BF16 KV):
+### If Deploying Track B (`Muse-Glimmer-1.5-30B-NVFP4` + `1M` BF16 KV + Zero-LoRA Abliteration):
 
 ```bash
 mkdir -p models/muse-glimmer-1.5
@@ -117,6 +111,7 @@ huggingface-cli download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant \
   --local-dir models/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-NVFP4-assistant
 
 # 3) Optional (Recommended for Uncensored): Single-file 52L pre-postnorm abliteration tensor (ONLY 6.7 MB, 0 LoRA!)
+#    IMPORTANT: Download ONLY 'abliteration_edit.safetensors' — do NOT download the full 60 GB BF16 repo!
 python3 - <<'PY'
 import os, urllib.request
 ep = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
@@ -131,11 +126,11 @@ PY
 
 ---
 
-## 4. Configure HugePages & Install Persistent `systemd` Service(s)
+## 4. Select HugePages Memory Tier & Install Persistent `systemd` Service
 
-**Unified-Memory Safety Rule**: Never run two full-VRAM processes simultaneously on the same Thor node. `./install_service.sh` automatically stops and disables any conflicting unit (`qwen4.service`, `qwen4-pp1.service`, `muse.service`) on that node before allocating HugePages!
+**Unified-Memory Safety Rule**: Never run `pico-qwen4` and `pico-muse` simultaneously on port `8000`. `./install_service.sh` automatically stops and disables the opposite `systemd` unit (`qwen4.service` vs `muse.service`) and configures `vm.nr_hugepages` before launching!
 
-### Track A1 Launch — Single-Thor `Qwen4-35B-A3B` (`qwen4.service`)
+### Track A Launch — `Qwen4-35B-A3B` (`qwen4.service`)
 
 | Tier | `PICO_MAX_SLOTS` | `PICO_MAX_CONTEXT` | `PICO_HUGEPAGES` (`2 MiB`/page) | GPU Carveout | `PICO_PLE_CACHE_MB` | Expected GPU Free |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -145,9 +140,10 @@ PY
 | Max Concurrency | `8` | `262144` | `24576` | `48.00 GiB` | `1024` | `0.59 GiB` |
 
 ```bash
+# 1) Verify 79 lossless sm_110a kernels
 ./build/pico-qwen4 --test-kernels
 
-# Omit PICO_LORA_DIR if stock alignment is preferred
+# 2) Install & start qwen4.service (add PICO_LORA_DIR="$PWD/models/Qwen4-35B-A3B-Uncensored-LoRA" if enabling Uncensored LoRA)
 PICO_MODEL_DIR="$PWD/models/Qwen4-35B-A3B-NVFP4" \
 PICO_DFLASH2_DIR="$PWD/models/Qwen4-35B-A3B-DFlash2-Agent" \
 PICO_LORA_DIR="$PWD/models/Qwen4-35B-A3B-Uncensored-LoRA" \
@@ -158,51 +154,28 @@ PICO_PLE_CACHE_MB=2048 \
 PICO_PORT=8000 \
 ./install_service.sh --qwen4
 ```
+*(If you did NOT download `Qwen4-35B-A3B-Uncensored-LoRA`, omit `PICO_LORA_DIR`.)*
 
 ---
 
-### Track A2 Launch — Dual-Thor `PP=2` `Qwen4-35B-A3B` (`qwen4-pp1.service` on Node 1 + `qwen4.service` on Node 2)
-
-1. **Verify Inter-Node Link Speed (`>= 2500Mb/s` recommended) & Tune `SO_ZEROCOPY` + EEE-Off on BOTH Nodes**:
-   ```bash
-   # Run on BOTH Node 1 and Node 2:
-   sudo ./scripts/tune_pp2_network.sh
-   ./build/pico-qwen4 --test-kernels
-   ```
-2. **On Node 1 (`<NODE1_IP>`): Install & Start `Stage 1 Worker` (`qwen4-pp1.service` listening on TCP `:39655`)**:
-   ```bash
-   PICO_MODEL_DIR="$PWD/models/Qwen4-35B-A3B-NVFP4" \
-   PICO_MAX_SLOTS=8 \
-   PICO_MAX_CONTEXT=262144 \
-   PICO_HUGEPAGES=24576 \
-   PICO_PLE_CACHE_MB=2048 \
-   PICO_PP_PORT=39655 \
-   ./install_service.sh --qwen4-pp1
-   ```
-   *(If enabling Uncensored LoRA, pass `PICO_LORA_DIR="$PWD/models/Qwen4-35B-A3B-Uncensored-LoRA"` on **BOTH** Node 1 and Node 2. Optionally pass `PICO_PP_ALLOW_PEER="<NODE2_IP>"` on Node 1 to whitelist only Node 2.)*
-
-3. **On Node 2 (`<NODE2_IP>`): Install & Start `Stage 2 Head` (`qwen4.service` serving HTTP/SSE & Web UI on `:8000`)**:
-   ```bash
-   PICO_MODEL_DIR="$PWD/models/Qwen4-35B-A3B-NVFP4" \
-   PICO_DFLASH2_DIR="$PWD/models/Qwen4-35B-A3B-DFlash2-Agent" \
-   PICO_MAX_SLOTS=8 \
-   PICO_MAX_CONTEXT=262144 \
-   PICO_HUGEPAGES=24576 \
-   PICO_PORT=8000 \
-   ./install_service.sh --qwen4-pp2 --peer <NODE1_IP>:39655
-   ```
-   *(Wait for `install_service.sh` to print `{"status":"ok","version":"0.12.0-cpp","model":"qwen4-35b-a3b","pp_stage":2,"api_key":false}`!)*
-
----
-
-### Track B Launch — Single-Thor `Muse-Glimmer-1.5-30B` (`muse.service`, `1×1M` 100% BF16 KV)
+### Track B Launch — `Muse-Glimmer-1.5-30B` (`muse.service`, `1×1M` 100% BF16 KV)
 
 | Tier | `PICO_MAX_CONTEXT` | `PICO_HUGEPAGES` (`2 MiB`/page) | GPU Carveout | 100% BF16 KV Pool | BF16 Prefill Cache | Total GPU Used | GPU Free |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **Full `1M` Context (Default)** | **`1048576`** | **`24870`** | **`48.57 GiB`** | `13.19 GiB` | `8.79 GiB` | **`41.10 GiB`** | **`~7.48 GiB`** |
 | Compact `262K` Context | `262144` | `18432` | `36.00 GiB` | `3.39 GiB` | `8.79 GiB` | `31.30 GiB` | `~4.70 GiB` |
 
+Complete `serve-muse.sh` / `install_service.sh --muse` configuration parameters:
+- `PICO_MUSE_ROOT`: Parent folder containing `Muse-Glimmer-1.5-30B-NVFP4`, `Muse-Glimmer-1.5-30B-NVFP4-assistant`, and optional `abliteration_edit.safetensors` (default: `$PWD/models/muse-glimmer-1.5`).
+- `PICO_MUSE_SUBSPACE`: Auto-loads `$PICO_MUSE_ROOT/abliteration_edit.safetensors` if present; set to `none` to boot pure stock Meta weights, or pass a custom path.
+- `PICO_MUSE_SUBSPACE_ALPHA`: Default abliteration strength (default `1.0` = exact OpenUncensored `rmean28_s1.0`; overridable per HTTP request via `"ablate": false` or `"ablate_alpha": <float>` without recapturing CUDA Graphs!).
+- `PICO_EFFORT`: Default thinking effort when omitted by client (`low` [default, fast agent turns], `medium`, `high`, `xhigh`).
+- `PICO_MAX_CONTEXT`: Max context window in tokens (default `1048576` = `1M` tokens 100% BF16 KV).
+- `PICO_ALIAS`: Served model ID in `/v1/models` (default `muse-glimmer-1.5-30b`).
+- `PICO_API_KEY`: Optional Bearer / `x-api-key` authentication token (default empty = open on LAN).
+
 ```bash
+# Install & start muse.service (auto-loads DFlash-2 assistant & abliteration_edit.safetensors if present!)
 PICO_MUSE_ROOT="$PWD/models/muse-glimmer-1.5" \
 PICO_EFFORT=low \
 PICO_MAX_CONTEXT=1048576 \
@@ -213,30 +186,38 @@ PICO_PORT=8000 \
 
 ---
 
-## 5. Connect Coding Agents (`Claude Code`, `Codex CLI`, `Pi`, `OpenCode`, `Cursor`, `Sub2API`)
+## 5. Connect Coding Agents to Your Thor (`Claude Code`, `Codex CLI`, `Pi`, `OpenCode`, `Cursor`, `Sub2API`)
 
-Point all clients to `http://<THOR_IP>:8000` (use **Node 2's IP** for Dual-Thor `PP=2` Track A2):
+Both `pico-qwen4` (`model: "qwen4-35b-a3b"`, `262144` ctx) and `pico-muse` (`model: "muse-glimmer-1.5-30b"`, `1048576` ctx) natively expose **OpenAI Chat Completions (`/v1/chat/completions`)**, **Anthropic Messages (`/v1/messages` + `/v1/messages/count_tokens` + `/api/hello`)**, and **Token Counting (`/v1/responses/input_tokens`)** directly on `http://<THOR_IP>:8000`!
 
-### A. Claude Code (Direct Zero-Proxy `/v1/messages`)
+### A. Claude Code (Direct Zero-Proxy Connection to Either `Muse` or `Qwen4`!)
 ```bash
+# For Muse-Glimmer-1.5-30B (1M context):
 export ANTHROPIC_BASE_URL="http://<THOR_IP>:8000"
 export ANTHROPIC_AUTH_TOKEN="pico-thor"
-export ANTHROPIC_MODEL="qwen4-35b-a3b" # or "muse-glimmer-1.5-30b"
+export ANTHROPIC_MODEL="muse-glimmer-1.5-30b"
+export ANTHROPIC_SMALL_FAST_MODEL="muse-glimmer-1.5-30b"
+claude
+
+# For Qwen4-35B-A3B (262K context + Vision):
+export ANTHROPIC_BASE_URL="http://<THOR_IP>:8000"
+export ANTHROPIC_AUTH_TOKEN="pico-thor"
+export ANTHROPIC_MODEL="qwen4-35b-a3b"
 export ANTHROPIC_SMALL_FAST_MODEL="qwen4-35b-a3b"
 claude
 ```
 
 ### B. OpenAI Codex CLI (`~/.codex/config.toml`)
 ```toml
-model = "qwen4-35b-a3b" # or "muse-glimmer-1.5-30b"
+model = "muse-glimmer-1.5-30b" # or "qwen4-35b-a3b"
 model_provider = "pico-thor"
-model_reasoning_effort = "low"
+model_reasoning_effort = "low" # "low" | "medium" | "high" | "xhigh"
 
 [model_providers.pico-thor]
 name = "pico-thor"
 base_url = "http://<THOR_IP>:8000/v1"
 env_key = "PICO_API_KEY"
-wire_api = "chat"
+wire_api = "chat" # pico-qwen4 also supports wire_api = "responses"
 ```
 
 ### C. Pi Coding Agent (`~/.pi/agent/models.json`)
@@ -249,19 +230,19 @@ wire_api = "chat"
       "api": "openai-completions",
       "models": [
         {
-          "id": "qwen4-35b-a3b",
-          "name": "Qwen4 35B A3B (Thor Single / Dual-Thor PP=2 262K + Vision)",
-          "reasoning": true,
-          "input": ["text", "image"],
-          "contextWindow": 262144,
-          "maxTokens": 32768
-        },
-        {
           "id": "muse-glimmer-1.5-30b",
           "name": "Muse Glimmer 1.5 30B (Thor 1M BF16)",
           "reasoning": true,
           "input": ["text"],
           "contextWindow": 1048576,
+          "maxTokens": 32768
+        },
+        {
+          "id": "qwen4-35b-a3b",
+          "name": "Qwen4 35B A3B (Thor 262K + Vision)",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "contextWindow": 262144,
           "maxTokens": 32768
         }
       ]
@@ -270,14 +251,34 @@ wire_api = "chat"
 }
 ```
 
-### D. Sub2API Multi-Protocol Gateway (`weishaw/sub2api`)
-- Add Account with `platform = openai`, `type = apikey`, `base_url = http://<THOR_IP>:8000/v1`, `model_mapping = {"qwen4-35b-a3b": "qwen4-35b-a3b"}` (or `{"muse-glimmer-1.5-30b": "muse-glimmer-1.5-30b"}`), `concurrency = 8` (Dual-Thor `PP=2`), `6` (Single-Thor Qwen4), or `4` (Muse), `extra.openai_responses_supported = false`.
+### D. OpenCode (`opencode.json`) & Cursor / Cline / Roo Code
+- **Cursor / Cline / Roo Code**: Provider = `OpenAI Compatible`, Base URL = `http://<THOR_IP>:8000/v1`, API Key = `pico-thor`, Model ID = `muse-glimmer-1.5-30b` (or `qwen4-35b-a3b`).
+- **OpenCode (`opencode.json`)**:
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "pico-thor": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "pico-thor",
+      "options": { "baseURL": "http://<THOR_IP>:8000/v1", "apiKey": "pico-thor" },
+      "models": {
+        "muse-glimmer-1.5-30b": { "name": "Muse Glimmer 1.5 30B (1M)", "limit": { "context": 1048576, "output": 32768 } },
+        "qwen4-35b-a3b": { "name": "Qwen4 35B A3B (262K)", "limit": { "context": 262144, "output": 32768 } }
+      }
+    }
+  }
+}
+```
+
+### E. Sub2API Multi-Protocol Gateway (`weishaw/sub2api`)
+- Add Account with `platform = openai`, `type = apikey`, `base_url = http://<THOR_IP>:8000/v1`, `model_mapping = {"muse-glimmer-1.5-30b": "muse-glimmer-1.5-30b"}` (or `{"qwen4-35b-a3b": "qwen4-35b-a3b"}`), `concurrency = 4` (Muse) or `6` (Qwen4), `extra.openai_responses_supported = false`. Both engines configure `180s` HTTP Keep-Alive (`> 90s` Go `IdleConnTimeout`) for zero `502` idle-socket resets.
 
 ---
 
 ## 6. Mandatory End-to-End Verification & Final Report to User
 
-Run on the HTTP head node (the Single-Thor machine, or **Node 2** in Dual-Thor `PP=2`):
+Run this self-contained Python verification block (checks `/health`, OpenAI `/v1/chat/completions` tool call, Anthropic `/v1/messages`, and standardized throughput):
 
 ```bash
 python3 - <<'PY'
@@ -322,6 +323,6 @@ python3 scripts/thor_bench.py http://127.0.0.1:8000/v1 "$MODEL_ID" --no-thinking
 ```
 
 Confirm zero `nvmap` / OOM errors in `dmesg | tail -n 20`, then report to the user:
-1. Active deployment mode (**Single-Thor Qwen4**, **Dual-Thor `PP=2` Qwen4 (`pp_stage=2, max_slots=8`)**, or **Single-Thor Muse `1M` BF16 KV**), served model ID, and whether `Uncensored` abliteration is active;
+1. Active service (`qwen4.service` or `muse.service`), served model ID, context window (`4×262K` / `6×262K` or `1×1M` BF16 KV), and whether `Uncensored` abliteration is active;
 2. Ready-to-copy client URLs (`http://<thor-ip>:8000/v1` for OpenAI/Codex/Pi/Cursor, `http://<thor-ip>:8000` for Claude Code, plus Web Dashboard `http://<thor-ip>:8000/` when running `pico-qwen4`);
 3. GPU & host RAM headroom and measured `thor_bench.py` speeds.

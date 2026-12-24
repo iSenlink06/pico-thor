@@ -121,6 +121,14 @@ void bf16_linear(const __nv_bfloat16* W,
                  int M, int N, int K,
                  cudaStream_t st);
 
+// Scaled BF16 linear: Y[M, N] = alpha * (X[M, K] @ W[N, K]^T)
+void bf16_linear_alpha(const __nv_bfloat16* W,
+                       const __nv_bfloat16* X,
+                       __nv_bfloat16* Y,
+                       int M, int N, int K,
+                       float alpha,
+                       cudaStream_t st);
+
 // RMSNorm: Y = rmsnorm(X, eps) * (W ? W : 1)
 void rmsnorm_bf16(const __nv_bfloat16* X,
                   const __nv_bfloat16* W,

@@ -482,6 +482,7 @@ struct PicoHttpServer::Impl {
     void handle_openai_completions(PicoHttpServer& self, const httplib::Request& req, httplib::Response& res);
     void handle_anthropic_messages(PicoHttpServer& self, const httplib::Request& req, httplib::Response& res);
     void handle_openai_responses(PicoHttpServer& self, const httplib::Request& req, httplib::Response& res);
+    void handle_nll(PicoHttpServer& self, const httplib::Request& req, httplib::Response& res);
     void handle_api_bench(PicoHttpServer& self, const httplib::Request& req, httplib::Response& res);
 };
 
@@ -752,7 +753,7 @@ void PicoHttpServer::Impl::handle_openai_chat(PicoHttpServer& self, const httpli
 
     GenRequest gr = build_gen_request(self, body, "openai", "/v1/chat/completions",
                                       std::move(rp.prompt_ids), std::move(rp.images),
-                                      4096, "max_completion_tokens", "max_tokens");
+                                      32768, "max_completion_tokens", "max_tokens");
     const std::string cid = "chatcmpl-" + random_hex(16);
     const int64_t created = static_cast<int64_t>(std::time(nullptr));
     auto gen_stream = std::make_shared<GenStream>();
@@ -1388,7 +1389,7 @@ void PicoHttpServer::Impl::handle_anthropic_messages(PicoHttpServer& self, const
 
     GenRequest gr = build_gen_request(self, body, "anthropic", "/v1/messages",
                                       std::move(rp.prompt_ids), std::move(rp.images),
-                                      4096, "max_tokens", nullptr);
+                                      32768, "max_tokens", nullptr);
     const std::string mid = "msg_" + random_hex(16);
     auto gen_stream = std::make_shared<GenStream>();
     tracker->on_engine_start();
@@ -1867,7 +1868,7 @@ void PicoHttpServer::Impl::handle_openai_responses(PicoHttpServer& self, const h
 
     GenRequest gr = build_gen_request(self, body, "openai", "/v1/responses",
                                       std::move(rp.prompt_ids), std::move(rp.images),
-                                      4096, "max_output_tokens", "max_tokens");
+                                      32768, "max_output_tokens", "max_tokens");
     const std::string resp_id = "resp_" + random_hex(16);
     const int64_t created_at = static_cast<int64_t>(std::time(nullptr));
     auto gen_stream = std::make_shared<GenStream>();
@@ -3616,12 +3617,9 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
     // ---- Health & SGLang / Basalt Status & Ops ----
     auto handle_health = [&self](const httplib::Request&, httplib::Response& res) {
         bool ok = self.runner_.is_alive();
-        auto info = self.runner_.info();
         send_json(res, ok ? 200 : 503, ojson{
             {"status", ok ? "ok" : "unavailable"},
-            {"version", info.version},
             {"model", self.cfg_.alias},
-            {"pp_stage", info.pp_stage},
             {"api_key", !self.cfg_.api_key.empty()},
         });
     };
@@ -3667,8 +3665,6 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
             {"lora", info.has_lora},
             {"kv_dtype", info.kv_dtype},
             {"dense_dtype", info.dense_dtype},
-            {"pp_stage", info.pp_stage},
-            {"pp_split", info.pp_split},
         });
     });
 
@@ -3689,8 +3685,6 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
             {"enable_dflash", info.enable_dflash},
             {"enable_vision", info.enable_vision},
             {"has_lora", info.has_lora},
-            {"pp_stage", info.pp_stage},
-            {"pp_split", info.pp_split},
             {"gpu_name", info.gpu_name},
             {"cuda_version", info.cuda_version},
             {"live_state", tel.live_state},
@@ -3994,6 +3988,61 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
     svr.Post("/v1/responses", [this, &self](const httplib::Request& req, httplib::Response& res) {
         handle_openai_responses(self, req, res);
     });
+    svr.Post("/v1/nll", [this, &self](const httplib::Request& req, httplib::Response& res) {
+        handle_nll(self, req, res);
+    });
+}
+
+void PicoHttpServer::Impl::handle_nll(PicoHttpServer& self, const httplib::Request& req, httplib::Response& res) {
+    if (!check_auth(self, req, res, false)) return;
+    ojson body;
+    try {
+        body = ojson::parse(req.body);
+        if (!body.is_object()) throw std::invalid_argument("request body must be a JSON object");
+    } catch (const std::exception& e) {
+        send_openai_error(res, 400, std::string("Invalid JSON: ") + e.what());
+        return;
+    }
+
+    NllEvalRequest nreq;
+    try {
+        nreq.eval_start = opt_int(body, "eval_start", 1);
+        nreq.per_token  = opt_bool(body, "per_token", false);
+        if (body.contains("tokens") && body["tokens"].is_array()) {
+            for (const auto& t : body["tokens"]) nreq.token_ids.push_back(static_cast<int32_t>(t.get<int64_t>()));
+        } else if (body.contains("messages") && body["messages"].is_array()) {
+            auto rp = render_chat_prompt(self, body["messages"], body.contains("tools") ? body["tools"] : ojson(), body);
+            nreq.token_ids = std::move(rp.prompt_ids);
+        } else if (body.contains("prompt") && body["prompt"].is_string()) {
+            nreq.token_ids = self.tok_.tokenize_segment(body["prompt"].get<std::string>(), true);
+        } else if (body.contains("text") && body["text"].is_string()) {
+            nreq.token_ids = self.tok_.tokenize_segment(body["text"].get<std::string>(), true);
+        } else {
+            throw std::invalid_argument("provide tokens, messages, prompt, or text");
+        }
+        validate_prompt_len(self, nreq.token_ids);
+    } catch (const std::exception& e) {
+        send_openai_error(res, 400, e.what());
+        return;
+    }
+
+    const auto r = self.runner_.eval_nll(std::move(nreq));
+    if (!r.ok) {
+        send_openai_error(res, 500, r.error.empty() ? "eval_nll failed" : r.error);
+        return;
+    }
+    ojson out = {
+        {"object", "nll"},
+        {"model", self.cfg_.alias},
+        {"total_tokens", r.total_tokens},
+        {"eval_tokens", r.eval_tokens},
+        {"sum_nll", r.sum_nll},
+        {"mean_nll", r.mean_nll},
+        {"ppl", r.ppl},
+        {"elapsed_ms", r.elapsed_ms},
+    };
+    if (!r.token_nlls.empty()) out["token_nlls"] = r.token_nlls;
+    send_json(res, 200, out);
 }
 
 // ============================================================================

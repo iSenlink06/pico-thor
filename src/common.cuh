@@ -166,7 +166,40 @@ struct QsaLayerCache {
     __nv_bfloat16* idx_k_comp = nullptr;       // [max_ctx/4, 128] BF16
     __nv_bfloat16* idx_k_tail = nullptr;       // [4, 128] BF16
     __nv_bfloat16* idx_k_verify_raw = nullptr; // [8, 128] BF16
+    const int32_t* kv_page_table = nullptr;    // Optional [max_ctx/64] 64-tok page table (nullptr = flat)
 };
+
+constexpr int kQsaPageShift  = 6;
+constexpr int kQsaPageTokens = 1 << kQsaPageShift; // 64 tokens/page
+constexpr int kQsaPageGroups = kQsaPageTokens >> 2; // 16 idx_k_comp groups/page
+
+__device__ __host__ __forceinline__ size_t qsa_pt_tok(const int32_t* pt, int pos) {
+    if (!pt) return (size_t)pos;
+#ifdef __CUDA_ARCH__
+    const int pid = __ldg(pt + (pos >> kQsaPageShift));
+#else
+    const int pid = pt[pos >> kQsaPageShift];
+#endif
+    return ((size_t)pid << kQsaPageShift) | (size_t)(pos & (kQsaPageTokens - 1));
+}
+
+__device__ __host__ __forceinline__ size_t qsa_pt_grp(const int32_t* pt, int g) {
+    if (!pt) return (size_t)g;
+#ifdef __CUDA_ARCH__
+    const int pid = __ldg(pt + (g >> (kQsaPageShift - 2)));
+#else
+    const int pid = pt[g >> (kQsaPageShift - 2)];
+#endif
+    return ((size_t)pid << (kQsaPageShift - 2)) | (size_t)(g & (kQsaPageGroups - 1));
+}
+
+__device__ __host__ __forceinline__ size_t qsa_phys_tok(const QsaLayerCache& c, int pos) {
+    return qsa_pt_tok(c.kv_page_table, pos);
+}
+
+__device__ __host__ __forceinline__ size_t qsa_phys_grp(const QsaLayerCache& c, int g) {
+    return qsa_pt_grp(c.kv_page_table, g);
+}
 
 // Shared per-layer temporary KV + path-specific Indexer K storage for DDTree verify (B * N <= 64 -> ~1.6 MiB total!)
 struct QsaTreeKvBuf {
@@ -404,7 +437,9 @@ __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
     __half h = *reinterpret_cast<__half*>(&h2);
     return __half2float(h);
 #else
-    return float(__nv_fp8_e4m3(b));
+    __nv_fp8_e4m3 q;
+    *reinterpret_cast<uint8_t*>(&q) = b;
+    return float(q);
 #endif
 }
 
@@ -640,6 +675,53 @@ __device__ __forceinline__ void ld_v8_cs_u32(const void* ptr, uint32_t (&out)[8]
 #endif
 }
 
+
+// Streaming weight L2 evict-first policy (keeps GDN S_state, activations, and KV L2-hot!)
+__device__ __forceinline__ uint64_t l2_evict_first_policy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t pol;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+#else
+    return 0ULL;
+#endif
+}
+
+__device__ __forceinline__ uint4 ld_u4_ef(const void* ptr, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm volatile(
+        "ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr), "l"(pol));
+    return v;
+#else
+    (void)pol;
+    return __ldg(reinterpret_cast<const uint4*>(ptr));
+#endif
+}
+
+__device__ __forceinline__ void ld_v8_ef_u32(const void* ptr, uint32_t (&out)[8]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile("ld.global.cs.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                 : "=r"(out[0]), "=r"(out[1]), "=r"(out[2]), "=r"(out[3]),
+                   "=r"(out[4]), "=r"(out[5]), "=r"(out[6]), "=r"(out[7])
+                 : "l"(ptr));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint64_t pol = l2_evict_first_policy();
+    const uint4* p = reinterpret_cast<const uint4*>(ptr);
+    uint4 a = ld_u4_ef(p + 0, pol);
+    uint4 b = ld_u4_ef(p + 1, pol);
+    out[0]=a.x; out[1]=a.y; out[2]=a.z; out[3]=a.w;
+    out[4]=b.x; out[5]=b.y; out[6]=b.z; out[7]=b.w;
+#else
+    const uint4* p = reinterpret_cast<const uint4*>(ptr);
+    uint4 a = __ldg(p + 0), b = __ldg(p + 1);
+    out[0]=a.x; out[1]=a.y; out[2]=a.z; out[3]=a.w;
+    out[4]=b.x; out[5]=b.y; out[6]=b.z; out[7]=b.w;
+#endif
+}
+
 __device__ __forceinline__ void pdl_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     cudaGridDependencySynchronize();
@@ -756,6 +838,7 @@ inline int pdl_mode() {
 }
 
 inline size_t pdl_upgrade_graph(cudaGraph_t g) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
     if (!g || pdl_mode() <= 0) return 0;
     size_t n_edges = 0;
     if (cudaGraphGetEdges(g, nullptr, nullptr, nullptr, &n_edges) != cudaSuccess || n_edges == 0) return 0;
@@ -807,6 +890,10 @@ inline size_t pdl_upgrade_graph(cudaGraph_t g) {
         fprintf(stderr, "[PDL] upgraded %zu / %zu graph edges to LaunchCompletion programmatic\n", upgraded, n_edges);
     }
     return upgraded;
+#else
+    (void)g;
+    return 0;
+#endif
 }
 
 // ============================================================================

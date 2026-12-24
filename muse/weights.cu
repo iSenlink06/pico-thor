@@ -296,4 +296,97 @@ bool MuseWeights::load_dflash(const std::string& draft_dir, std::string& err) {
     return true;
 }
 
+bool MuseWeights::load_mxfp8(const pico::SafetensorsRepo& repo,
+                             const std::string& prefix,
+                             Mxfp8Mat& out,
+                             std::string& err) {
+    const pico::TensorEntry* tw = repo.find(prefix + ".weight");
+    const pico::TensorEntry* ts = repo.find(prefix + ".weight_scale_inv");
+    if (!tw || !ts) {
+        err = "Missing MXFP8 pair for: " + prefix;
+        return false;
+    }
+    if (tw->shape.size() != 2 || tw->dtype != pico::DType::F8_E4M3) {
+        err = "Unexpected MXFP8 weight shape/dtype for: " + prefix;
+        return false;
+    }
+    out.N = static_cast<int>(tw->shape[0]);
+    out.K = static_cast<int>(tw->shape[1]);
+    if (out.K % 32 != 0 || ts->shape.size() != 2 ||
+        ts->shape[0] != out.N || ts->shape[1] != out.K / 32 ||
+        ts->dtype != pico::DType::U8) {
+        err = "Unexpected MXFP8 weight_scale_inv shape/dtype for: " + prefix;
+        return false;
+    }
+    size_t wbytes = static_cast<size_t>(out.N) * out.K;
+    size_t sbytes = static_cast<size_t>(out.N) * (out.K / 32);
+    std::vector<uint8_t> h_w(wbytes), h_s(sbytes);
+    if (!repo.read_tensor_raw(*tw, h_w.data(), err)) return false;
+    if (!repo.read_tensor_raw(*ts, h_s.data(), err)) return false;
+
+    out.w = static_cast<__nv_fp8_e4m3*>(alloc_gpu(wbytes));
+    out.scales = static_cast<uint8_t*>(alloc_gpu(sbytes));
+    CUDA_CHECK(cudaMemcpy(out.w, h_w.data(), wbytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(out.scales, h_s.data(), sbytes, cudaMemcpyHostToDevice));
+    return true;
+}
+
+bool MuseWeights::load_vision(const std::string& model_dir, std::string& err) {
+    auto t0 = std::chrono::steady_clock::now();
+    pico::SafetensorsRepo repo;
+    if (!repo.open(model_dir, err)) return false;
+
+    if (!repo.find("model.vision_tower.patch_embedder.patch_embedding.weight")) {
+        vis.loaded = false;
+        fprintf(stderr, "[MuseWeights] No vision_tower tensors found in %s (text-only mode)\n",
+                model_dir.c_str());
+        return true;
+    }
+
+    size_t bytes_before = total_bytes_;
+    vis.patch_emb   = load_bf16(repo, "model.vision_tower.patch_embedder.patch_embedding.weight", false, err);
+    vis.pos_emb     = load_bf16(repo, "model.vision_tower.patch_embedder.position_embedding_table.weight", false, err);
+    vis.ln_pre_w    = load_bf16(repo, "model.vision_tower.ln_pre.weight", false, err);
+    vis.ln_pre_b    = load_bf16(repo, "model.vision_tower.ln_pre.bias", false, err);
+    vis.ln_post_w   = load_bf16(repo, "model.vision_tower.ln_post.weight", false, err);
+    vis.ln_post_b   = load_bf16(repo, "model.vision_tower.ln_post.bias", false, err);
+    vis.adapter_fc1 = load_bf16(repo, "model.vision_adapter.fc1.weight", false, err);
+    vis.adapter_fc2 = load_bf16(repo, "model.vision_adapter.fc2.weight", false, err);
+    vis.projection  = load_bf16(repo, "model.vision_projection.weight", false, err);
+    if (!vis.patch_emb || !vis.pos_emb || !vis.ln_pre_w || !vis.ln_pre_b ||
+        !vis.ln_post_w || !vis.ln_post_b || !vis.adapter_fc1 ||
+        !vis.adapter_fc2 || !vis.projection) return false;
+
+    for (int l = 0; l < kVisLayers; ++l) {
+        std::string p = "model.vision_tower.layers." + std::to_string(l) + ".";
+        auto& lw = vis.layers[l];
+        lw.norm1_w   = load_bf16(repo, p + "norm1.weight", false, err);
+        lw.norm1_b   = load_bf16(repo, p + "norm1.bias", false, err);
+        lw.norm2_w   = load_bf16(repo, p + "norm2.weight", false, err);
+        lw.norm2_b   = load_bf16(repo, p + "norm2.bias", false, err);
+        lw.q_bias    = load_bf16(repo, p + "attn.q_proj.bias", false, err);
+        lw.k_bias    = load_bf16(repo, p + "attn.k_proj.bias", false, err);
+        lw.v_bias    = load_bf16(repo, p + "attn.v_proj.bias", false, err);
+        lw.proj_bias = load_bf16(repo, p + "attn.proj.bias", false, err);
+        lw.fc1_bias  = load_bf16(repo, p + "mlp.fc1.bias", false, err);
+        lw.fc2_bias  = load_bf16(repo, p + "mlp.fc2.bias", false, err);
+        if (!lw.norm1_w || !lw.norm1_b || !lw.norm2_w || !lw.norm2_b ||
+            !lw.q_bias || !lw.k_bias || !lw.v_bias || !lw.proj_bias ||
+            !lw.fc1_bias || !lw.fc2_bias) return false;
+
+        if (!load_mxfp8(repo, p + "attn.q_proj", lw.q_proj, err)) return false;
+        if (!load_mxfp8(repo, p + "attn.k_proj", lw.k_proj, err)) return false;
+        if (!load_mxfp8(repo, p + "attn.v_proj", lw.v_proj, err)) return false;
+        if (!load_mxfp8(repo, p + "attn.proj",   lw.proj,   err)) return false;
+        if (!load_nvfp4(repo, p + "mlp.fc1",     lw.fc1, false, false, err)) return false;
+        if (!load_mxfp8(repo, p + "mlp.fc2",     lw.fc2,    err)) return false;
+    }
+
+    vis.loaded = true;
+    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    fprintf(stderr, "[MuseWeights] Loaded ViT-G/14 Vision (50L MXFP8+NVFP4 + Adapter + Proj): %.2f GiB in %.2fs\n",
+            (double)(total_bytes_ - bytes_before) / (1024.0 * 1024.0 * 1024.0), sec);
+    return true;
+}
+
 } // namespace muse

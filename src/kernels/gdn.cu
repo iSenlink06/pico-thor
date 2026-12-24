@@ -141,8 +141,8 @@ __global__ void k_gdn_qkv_z_ab_m1(const uint8_t* __restrict__ w_qkv,
     pdl_wait();
     // 2-stage overlapped 256-bit v8.u32: issue BOTH k-halves before computing so it=1 DRAM latency is 100% hidden!
     uint32_t w0[8], w1[8];
-    ld_v8_u32(wr + (size_t)lane * 32, w0);
-    ld_v8_u32(wr + (size_t)(32 + lane) * 32, w1);
+    ld_v8_cs_u32(wr + (size_t)lane * 32, w0);
+    ld_v8_cs_u32(wr + (size_t)(32 + lane) * 32, w1);
     float acc = gdn_fp8_dot16_bf16(w0[0], w0[1], w0[2], w0[3], x_in + (size_t)lane * 32)
               + gdn_fp8_dot16_bf16(w0[4], w0[5], w0[6], w0[7], x_in + (size_t)lane * 32 + 16);
     acc      += gdn_fp8_dot16_bf16(w1[0], w1[1], w1[2], w1[3], x_in + (size_t)(32 + lane) * 32)

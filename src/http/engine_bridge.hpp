@@ -23,7 +23,7 @@ struct GenRequest {
     std::vector<int32_t> prompt_ids;
     std::vector<ProcessedImage> images;
 
-    int32_t max_tokens = 4096;
+    int32_t max_tokens = 32768;
     float temperature = 0.0f;
     float top_p = 0.95f;
     int32_t top_k = 20;
@@ -175,10 +175,8 @@ private:
 struct EngineInfo {
     std::string model_dir;
     std::string alias = "qwen4-35b-a3b";
-    std::string version = "0.12.0-cpp";
+    std::string version = "0.11.0-cpp";
     std::string commit;
-    int32_t pp_stage = 0;
-    int32_t pp_split = 0;
     int32_t max_slots = 4;
     int32_t max_context = 262144;
     bool enable_dflash = true;
@@ -236,6 +234,24 @@ struct EngineTelemetry {
     uint64_t gpu_vram_experts = 0;
 };
 
+struct NllEvalRequest {
+    std::vector<int32_t> token_ids;
+    int32_t              eval_start = 1;
+    bool                 per_token  = false;
+};
+
+struct NllEvalResponse {
+    bool               ok = false;
+    std::string        error;
+    int32_t            total_tokens = 0;
+    int32_t            eval_tokens  = 0;
+    double             sum_nll  = 0.0;
+    double             mean_nll = 0.0;
+    double             ppl      = 0.0;
+    double             elapsed_ms = 0.0;
+    std::vector<float> token_nlls;
+};
+
 class EngineRunner {
 public:
     virtual ~EngineRunner() = default;
@@ -247,6 +263,9 @@ public:
     virtual void flush_cache() = 0;
     virtual EngineTelemetry telemetry() const = 0;
     virtual void set_token_class_table(const pico::TokenClassTable*) {}
+    virtual NllEvalResponse eval_nll(NllEvalRequest) {
+        NllEvalResponse r; r.error = "eval_nll not supported"; return r;
+    }
 };
 
 }  // namespace pico_http

@@ -133,10 +133,7 @@ bool ModelWeights::load(const std::string& target_dir,
 
     SafetensorsRepo repo;
     if (!repo.open(target_dir, err)) return false;
-    const int pp_stage = std::getenv("PICO_PP_STAGE") ? std::atoi(std::getenv("PICO_PP_STAGE")) : 0;
-    if (pp_stage != 2) {
-        if (!ple_disk.init(repo, err)) return false;
-    }
+    if (!ple_disk.init(repo, err)) return false;
 
     FileCache fc(repo.files());
 
@@ -317,18 +314,33 @@ bool ModelWeights::load(const std::string& target_dir,
         embed_tokens = load_bf16_raw(mp + "embed_tokens.weight", (size_t)kVocab * kHidden);
         if (!embed_tokens) { cleanup(); return false; }
 
-        if (pp_stage != 1) {
-            if (!load_dense(repo, fc, "lm_head.weight", kVocab, kHidden, lm_head, true)) {
-                cleanup(); return false;
+        if (!load_dense(repo, fc, "lm_head.weight", kVocab, kHidden, lm_head, true)) {
+            cleanup(); return false;
+        }
+        {
+            const char* cert_env = std::getenv("PICO_CERT_LMHEAD");
+            const bool cert_on = cert_env ? (std::atoi(cert_env) != 0) : false;
+            if (cert_on && (lm_head.dtype == DenseDType::FP8 || lm_head.dtype == DenseDType::BF16)) {
+                auto alloc_cb = [](void* ctx, size_t bytes) -> void* {
+                    return static_cast<ModelWeights*>(ctx)->alloc_gpu(bytes);
+                };
+                if (!cert_build_nvfp4_lm_head(lm_head, alloc_cb, this, 0)) {
+                    fprintf(stderr, "[pico-qwen4] WARNING: Certified NVFP4 LM Head build skipped.\n");
+                } else {
+                    CUDA_CHECK(cudaStreamSynchronize(0));
+                    double mb = ((double)lm_head.N * ((lm_head.K >> 1) + (lm_head.K >> 4)) + (double)lm_head.N * 32.0) / (1024.0 * 1024.0);
+                    fprintf(stderr, "[pico-qwen4] Built Certified NVFP4 LM Head (%.1f MiB mirror + CS bounds)\n", mb);
+                }
             }
-            final_hc.hc_norm = load_bf16_raw(mp + "hyper_connection_mixer.hc_norm.weight", kHCDim);
-            if (!final_hc.hc_norm) { cleanup(); return false; }
-            if (!load_dense(repo, fc, mp + "hyper_connection_mixer.input_mix_weight_down.weight", kHCRank, kHCDim, final_hc.down, true)) {
-                cleanup(); return false;
-            }
-            if (!load_dense(repo, fc, mp + "hyper_connection_mixer.input_mix_weight_up.weight", kHCDim, kHCRank, final_hc.up, true)) {
-                cleanup(); return false;
-            }
+        }
+
+        final_hc.hc_norm = load_bf16_raw(mp + "hyper_connection_mixer.hc_norm.weight", kHCDim);
+        if (!final_hc.hc_norm) { cleanup(); return false; }
+        if (!load_dense(repo, fc, mp + "hyper_connection_mixer.input_mix_weight_down.weight", kHCRank, kHCDim, final_hc.down, true)) {
+            cleanup(); return false;
+        }
+        if (!load_dense(repo, fc, mp + "hyper_connection_mixer.input_mix_weight_up.weight", kHCDim, kHCRank, final_hc.up, true)) {
+            cleanup(); return false;
         }
 
         auto load_hc = [&](const std::string& pfx, HC4Weights& h) -> bool {
@@ -340,15 +352,12 @@ bool ModelWeights::load(const std::string& target_dir,
             return true;
         };
 
-        // Load stage-active layers (Stage 1: 0..23, Stage 2: 20..39, Standalone: 0..39)
-        const int l_begin = (pp_stage == 2) ? 20 : 0;
-        const int l_end   = (pp_stage == 1) ? 24 : kLayers;
+        // Load all 40 layers
         std::vector<float> h_s2(kExperts);
         for (int l = 0; l < kLayers; ++l) {
             LayerWeights& lw = layers[l];
             lw.is_qsa = is_qsa_layer(l);
             lw.has_ple = (l == kPleLayer);
-            if (l < l_begin || l >= l_end) continue;
             const std::string lp = mp + "layers." + std::to_string(l) + ".";
 
             if (!load_hc(lp + "attn_hyper_connection.", lw.attn_hc)) { cleanup(); return false; }

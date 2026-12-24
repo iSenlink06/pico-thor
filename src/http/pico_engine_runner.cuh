@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -32,8 +33,13 @@ public:
     void flush_cache() override;
     EngineTelemetry telemetry() const override;
     void set_token_class_table(const pico::TokenClassTable* tbl) override { eng_.set_token_class_table(tbl); }
+    NllEvalResponse eval_nll(NllEvalRequest req) override;
 
 private:
+    struct PendingNll {
+        NllEvalRequest req;
+        std::promise<NllEvalResponse> prom;
+    };
     struct PendingJob {
         GenRequest req;
         std::shared_ptr<GenStream> stream;
@@ -68,6 +74,7 @@ private:
     mutable std::mutex q_mu_;
     std::condition_variable q_cv_;
     std::deque<PendingJob> queue_;
+    std::deque<PendingNll> nll_queue_;
     int prep_inflight_ = 0;  // HTTP handlers currently JSON-parsing / tokenizing before submit()
     bool flush_requested_ = false;
     uint64_t flush_done_gen_ = 0;

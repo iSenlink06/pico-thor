@@ -30,6 +30,14 @@ struct DenseMat {
     float* row_scale = nullptr;
     uint8_t* nvfp4_codes = nullptr;
     uint8_t* nvfp4_scales = nullptr;
+    // Certified 4-bit NVFP4 mirror + Cauchy-Schwarz error bounds for 0-ULP lm_head
+    uint8_t* cert_nvfp4_codes = nullptr;
+    uint8_t* cert_nvfp4_scales = nullptr;
+    float* cert_nvfp4_row_scale = nullptr;
+    float* cert_row_bound = nullptr;
+    float* cert_what_norm = nullptr;
+    uint8_t* cert_grp_bounds = nullptr; // [N, 16] quantized per-group ||W_hat - W||_2 (G=16)
+    float* cert_grp_scale = nullptr;    // [N] per-row scale so cert_grp_bounds[g] * scale >= grp_err[g]
 };
 
 struct HC4Weights {

@@ -1,7 +1,4 @@
 #include "engine.cuh"
-#include "pp_pipeline.cuh"
-#define PICO_PP_WIRE_CONFIG_ONLY
-#include "pp_wire.hpp"
 #include "http/http_server.hpp"
 #include "http/pico_engine_runner.cuh"
 
@@ -57,19 +54,7 @@ void print_usage(const char* prog) {
         "  --port N               HTTP bind port (default: 8000)\n"
         "  --alias NAME           Served model alias (default: qwen4-35b-a3b)\n"
         "  --web-dir DIR          Web UI assets directory (default: web)\n"
-        "  --api-key KEY          Optional API key (Authorization: Bearer / x-api-key)\n"
-        "\n"
-        "Dual-Thor PP=2 Pipeline-Parallel Options (2.5GbE / 5GbE / 10GbE):\n"
-        "  --pp-stage 0|1|2       0=Single-Thor (default), 1=Stage 1 Worker (L0..20+PLE), 2=Stage 2 Head (L21..39+ViT+DFlash2+HTTP)\n"
-        "  --pp-peer HOST[:PORT]  Stage 2 target Stage 1 hostname or IPv4 (default port: --pp-port / 39655)\n"
-        "  --pp-bind ADDR         Stage 1 TCP bind address (default: 0.0.0.0)\n"
-        "  --pp-port N            Stage 1 TCP port (default: 39655)\n"
-        "  --pp-allow-peer IP     Optional Stage 1 peer IPv4 whitelist (default: allow any)\n"
-        "  --pp-split N           Pipeline split layer 20..23 (default: 21, symmetric 5+5 QSA KV)\n"
-        "  --pp-chunk N           Prefill chunk unit tokens 512..8192 (default: 3072)\n"
-        "  --pp-depth N           Rolling prefill pipeline depth 2..12 (default: 8)\n"
-        "  --pp-mixed-chunk N     Mixed prefill+decode chunk tokens 128..2048 (default: 1024)\n"
-        "  --pp-wire-mode MODE    Wire codec: gpu (default, 0-bit lossless + MSG_ZEROCOPY), raw, or cpu\n",
+        "  --api-key KEY          Optional API key (Authorization: Bearer / x-api-key)\n",
         prog);
 }
 
@@ -601,10 +586,6 @@ int main(int argc, char** argv) {
     std::string http_alias = "qwen4-35b-a3b";
     std::string http_web_dir = "web";
     std::string http_api_key;
-    bool explicit_dense = false;
-    bool explicit_kv    = false;
-    bool explicit_slots = false;
-    auto& pcfg = pico::pp_wire::mutable_pp_config();
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -617,16 +598,16 @@ int main(int argc, char** argv) {
         else if (a == "--lora")        cfg.lora_dir = need("--lora");
         else if (a == "--no-dflash")   cfg.enable_dflash = false;
         else if (a == "--no-vision")   cfg.enable_vision = false;
+        else if (a == "--no-paged-kv") cfg.enable_paged_kv = false;
+        else if (a == "--kv-pool-tokens") cfg.kv_pool_tokens = std::stoi(need("--kv-pool-tokens"));
         else if (a == "--dense-dtype") {
             std::string v = need("--dense-dtype");
             cfg.dense_dtype = (v == "fp8") ? pico::DenseDType::FP8 : pico::DenseDType::BF16;
-            explicit_dense = true;
         } else if (a == "--kv-dtype") {
             std::string v = need("--kv-dtype");
             cfg.kv_dtype = (v == "bf16") ? pico::KvDType::BF16 : pico::KvDType::FP8;
-            explicit_kv = true;
         }
-        else if (a == "--max-slots")    { cfg.max_slots = std::stoi(need("--max-slots")); explicit_slots = true; }
+        else if (a == "--max-slots")    cfg.max_slots = std::stoi(need("--max-slots"));
         else if (a == "--max-context")  cfg.max_context = std::stoi(need("--max-context"));
         else if (a == "--kv-ram-cache-gb")   cfg.kv_ram_cache_gb = std::stod(need("--kv-ram-cache-gb"));
         else if (a == "--kv-ram-min-tokens") cfg.kv_ram_min_tokens = std::stoi(need("--kv-ram-min-tokens"));
@@ -648,63 +629,7 @@ int main(int argc, char** argv) {
         else if (a == "--alias")        http_alias = need("--alias");
         else if (a == "--web-dir")      http_web_dir = need("--web-dir");
         else if (a == "--api-key")      http_api_key = need("--api-key");
-        else if (a == "--pp-stage") {
-            int s = std::stoi(need("--pp-stage"));
-            if (s < 0 || s > 2) { fprintf(stderr, "[pico-qwen4] --pp-stage must be 0, 1, or 2\n"); return 1; }
-            pcfg.stage = s;
-        }
-        else if (a == "--pp-peer") {
-            pico::pp_wire::parse_host_port(need("--pp-peer"), pcfg.port, pcfg.peer_host, pcfg.peer_port);
-        }
-        else if (a == "--pp-bind")       pcfg.bind_host = need("--pp-bind");
-        else if (a == "--pp-port") {
-            int p = std::stoi(need("--pp-port"));
-            if (p <= 0 || p > 65535) { fprintf(stderr, "[pico-qwen4] invalid --pp-port %d\n", p); return 1; }
-            bool keep_custom_peer_port = (!pcfg.peer_host.empty() && pcfg.peer_port != pcfg.port);
-            pcfg.port = p;
-            if (!keep_custom_peer_port) pcfg.peer_port = p;
-        }
-        else if (a == "--pp-allow-peer") pcfg.allow_peer = need("--pp-allow-peer");
-        else if (a == "--pp-split") {
-            int sp = std::stoi(need("--pp-split"));
-            if (sp < 20 || sp > 23) { fprintf(stderr, "[pico-qwen4] --pp-split must be in 20..23\n"); return 1; }
-            pcfg.split_layer = sp;
-        }
-        else if (a == "--pp-chunk") {
-            pcfg.chunk_unit = std::clamp(std::stoi(need("--pp-chunk")), 512, 8192);
-        }
-        else if (a == "--pp-depth") {
-            pcfg.rolling_depth = std::clamp(std::stoi(need("--pp-depth")), 2, 12);
-        }
-        else if (a == "--pp-mixed-chunk") {
-            pcfg.mixed_chunk = std::clamp(std::stoi(need("--pp-mixed-chunk")), 128, 2048);
-        }
-        else if (a == "--pp-wire-mode") {
-            std::string wm = need("--pp-wire-mode");
-            pcfg.wire_mode = pico::pp_wire::parse_wire_mode_str(wm.c_str());
-        }
         else { print_usage(argv[0]); return 1; }
-    }
-
-    if (pcfg.stage > 0) {
-        ::setenv("PICO_PP_STAGE", std::to_string(pcfg.stage).c_str(), 1);
-        ::setenv("PICO_PP_SPLIT", std::to_string(pcfg.split_layer).c_str(), 1);
-        if (!explicit_dense) cfg.dense_dtype = pico::DenseDType::FP8;
-        if (!explicit_kv)    cfg.kv_dtype = pico::KvDType::FP8;
-        if (!explicit_slots) cfg.max_slots = 8;
-        if (pcfg.stage == 1) {
-            cfg.enable_dflash = false;
-            cfg.enable_vision = false;
-        } else if (pcfg.stage == 2 && !test_kernels) {
-            if (pcfg.peer_host.empty()) {
-                fprintf(stderr, "[pico-qwen4] ERROR: --pp-stage 2 requires --pp-peer <STAGE1_HOST[:PORT]> (or PICO_PP_PEER)\n");
-                return 1;
-            }
-            if (!cfg.enable_dflash || cfg.dflash2_dir.empty()) {
-                fprintf(stderr, "[pico-qwen4] ERROR: --pp-stage 2 requires --dflash2 <DIR> drafter weights\n");
-                return 1;
-            }
-        }
     }
 
     if (test_kernels && cfg.target_dir.empty()) {
@@ -724,12 +649,6 @@ int main(int argc, char** argv) {
     if (!eng.init(cfg, err)) {
         fprintf(stderr, "[pico-qwen4] init failed: %s\n", err.c_str());
         return 1;
-    }
-
-    if (pcfg.stage == 1) {
-        signal(SIGPIPE, SIG_IGN);
-        pico::PdBench::serve_stage1(eng);
-        return 0;
     }
 
     if (!prompt_file.empty()) {
@@ -893,26 +812,7 @@ int main(int argc, char** argv) {
         int runs = (std::getenv("PICO_BENCH_RUNS") != nullptr) ? std::max(1, std::atoi(std::getenv("PICO_BENCH_RUNS"))) : 1;
         for (int r = 0; r < runs; ++r) {
             std::vector<int32_t> out_ids;
-            pico::GenerateStats st;
-            if (pcfg.stage == 2) {
-                eng.clear_all_prefix_caches();
-                int sid = eng.alloc_slot_for_prompt(pids, nullptr);
-                pico::Engine::ActiveSession sess;
-                sess.prompt_ids = pids;
-                sess.params = sp;
-                sess.on_token = [&](int32_t t) { out_ids.push_back(t); return true; };
-                pico::PdBench::init_session(eng, sess, sid);
-                while (sess.phase != pico::Engine::ActiveSession::Phase::DONE) {
-                    std::vector<pico::Engine::ActiveSession*> p_vec, d_vec;
-                    if (sess.phase == pico::Engine::ActiveSession::Phase::PREFILL) p_vec.push_back(&sess);
-                    else if (sess.phase == pico::Engine::ActiveSession::Phase::DECODE) d_vec.push_back(&sess);
-                    pico::PdBench::pump(eng, p_vec, d_vec, []() {}, []() { return false; });
-                }
-                st = sess.stats;
-                eng.free_slot(sid);
-            } else {
-                st = eng.generate_one(0, pids, sp, [&](int32_t t) { out_ids.push_back(t); return true; });
-            }
+            auto st = eng.generate_one(0, pids, sp, [&](int32_t t) { out_ids.push_back(t); return true; });
             double pf_tps  = st.prompt_tokens / std::max(st.prefill_ms / 1000.0, 1e-6);
             double dec_tps = std::max(0, st.completion_tokens - 1) / std::max(st.decode_ms / 1000.0, 1e-6);
             double al      = (double)st.completion_tokens / std::max(st.verify_steps, 1);

@@ -270,6 +270,16 @@ public:
     }
 
     int size() const { return (int)tokens_.size(); }
+    const std::vector<int32_t>& tokens() const { return tokens_; }
+    bool tail4(int32_t out[4]) const {
+        if ((int)tokens_.size() < 4) return false;
+        const size_t n = tokens_.size();
+        out[0] = tokens_[n - 4];
+        out[1] = tokens_[n - 3];
+        out[2] = tokens_[n - 2];
+        out[3] = tokens_[n - 1];
+        return true;
+    }
 
 private:
     int32_t find_edge(int32_t st, int32_t tok) const {
@@ -378,6 +388,110 @@ private:
     int32_t capped_    = 0;
     int32_t match_len_ = 0;
     int32_t match_end_ = 0;
+};
+
+// Cross-turn / cross-slot LFU 4-gram pattern cache (SpecMem, ~1 MiB, O(1) lookup).
+class GlobalSpecMem {
+public:
+    static constexpr int kBuckets = 8192;
+    static constexpr int kWays    = 2;
+    static constexpr int kMaxChain = 8;
+
+    void record_sequence(const int32_t* toks, int n) {
+        if (!toks || n < 6) return;
+        const int end = n - 2;
+        for (int i = 4; i <= end; ++i) {
+            const uint64_t h = hash4(toks + i - 4);
+            const int b = (int)(h & (kBuckets - 1));
+            const int cl = std::min(kMaxChain, n - i);
+            Slot* target = nullptr;
+            uint16_t min_lfu = 65535;
+            uint32_t min_lru = UINT32_MAX;
+            int min_w = 0;
+            for (int w = 0; w < kWays; ++w) {
+                Slot& s = table_[b][w];
+                if (s.hash64 == h && std::memcmp(s.ctx4, toks + i - 4, 16) == 0) {
+                    target = &s;
+                    break;
+                }
+                if (s.chain_len == 0) {
+                    target = &s;
+                    break;
+                }
+                if (s.lfu < min_lfu || (s.lfu == min_lfu && s.lru < min_lru)) {
+                    min_lfu = s.lfu;
+                    min_lru = s.lru;
+                    min_w = w;
+                }
+            }
+            if (!target) target = &table_[b][min_w];
+            if (target->hash64 == h && target->chain_len > 0 &&
+                std::memcmp(target->ctx4, toks + i - 4, 16) == 0) {
+                if (target->lfu < 65535) ++target->lfu;
+                target->lru = ++clock_;
+                if (cl > (int)target->chain_len ||
+                    (cl >= 2 && target->chain[0] == toks[i] && target->chain[1] == toks[i + 1])) {
+                    target->chain_len = (uint8_t)cl;
+                    for (int k = 0; k < cl; ++k) target->chain[k] = toks[i + k];
+                }
+            } else {
+                target->hash64 = h;
+                std::memcpy(target->ctx4, toks + i - 4, 16);
+                target->chain_len = (uint8_t)cl;
+                for (int k = 0; k < cl; ++k) target->chain[k] = toks[i + k];
+                target->lfu = 1;
+                target->lru = ++clock_;
+            }
+        }
+    }
+
+    bool probe(const int32_t ctx4[4], int32_t* out_chain, int max_cnt, int& out_len) const {
+        out_len = 0;
+        if (!ctx4 || !out_chain || max_cnt < 2) return false;
+        const uint64_t h = hash4(ctx4);
+        const int b = (int)(h & (kBuckets - 1));
+        for (int w = 0; w < kWays; ++w) {
+            const Slot& s = table_[b][w];
+            if (s.chain_len >= 2 && s.lfu >= 2 && s.hash64 == h &&
+                std::memcmp(s.ctx4, ctx4, 16) == 0) {
+                const int cnt = std::min<int>(max_cnt, s.chain_len);
+                for (int k = 0; k < cnt; ++k) out_chain[k] = s.chain[k];
+                out_len = cnt;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void clear() {
+        for (int b = 0; b < kBuckets; ++b)
+            for (int w = 0; w < kWays; ++w)
+                table_[b][w] = Slot{};
+        clock_ = 1;
+    }
+
+private:
+    struct Slot {
+        uint64_t hash64 = 0;
+        int32_t  ctx4[4] = {};
+        int32_t  chain[kMaxChain] = {};
+        uint8_t  chain_len = 0;
+        uint16_t lfu = 0;
+        uint32_t lru = 0;
+    };
+
+    static uint64_t hash4(const int32_t* c) {
+        uint64_t h = 0x9e3779b97f4a7c15ull;
+        for (int i = 0; i < 4; ++i) {
+            uint64_t v = (uint64_t)(uint32_t)c[i] + 0x9e3779b97f4a7c15ull;
+            v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ull;
+            h ^= v + (h << 6) + (h >> 2);
+        }
+        return h;
+    }
+
+    Slot     table_[kBuckets][kWays]{};
+    uint32_t clock_ = 1;
 };
 
 // Empirical-Bayes lookup acceptance rate model (Splash Apache-2.0 prior table + online decay)
@@ -495,17 +609,26 @@ inline int fuse_lookup_into_ddtree(const SpecTreePackView& df_in,
                                    int max_N,
                                    int max_depth,
                                    SpecTreePackView& out,
-                                   LookupTraceMeta& trace_out) {
+                                   LookupTraceMeta& trace_out,
+                                   const GlobalSpecMem* spec_mem = nullptr) {
     trace_out = LookupTraceMeta{};
     df_N = std::max(1, std::min(df_N, 16));
     max_N = std::max(1, std::min(max_N, 16));
     max_depth = std::max(1, std::min(max_depth, 15));
 
-    const int mlen = lookup.match_len();
+    int mlen = lookup.match_len();
     int32_t chain[15] = {};
-    const int clen = (mlen >= SuffixLookupIndex::kMinMatch)
-                     ? lookup.proposals(chain, std::min(max_depth, 15))
-                     : 0;
+    int clen = (mlen >= SuffixLookupIndex::kMinMatch)
+               ? lookup.proposals(chain, std::min(max_depth, 15))
+               : 0;
+    if (clen <= 0 && spec_mem != nullptr) {
+        int32_t t4[4] = {};
+        int sm_len = 0;
+        if (lookup.tail4(t4) && spec_mem->probe(t4, chain, std::min(max_depth, 8), sm_len) && sm_len >= 2) {
+            mlen = 4;
+            clen = sm_len;
+        }
+    }
     if (clen <= 0) {
         const int keep = std::min(df_N, max_N);
         for (int i = 0; i < keep; ++i) {

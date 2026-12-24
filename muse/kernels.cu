@@ -406,7 +406,7 @@ __global__ void k_bf16_to_f16_clamped(const __nv_bfloat16* __restrict__ X,
     reinterpret_cast<uint4*>(Y)[i] = bf16x8_to_f16x8_clamped(__ldg(reinterpret_cast<const uint4*>(X) + i));
 }
 
-template <int M_TILES, bool OUT_F32, bool APPLY_SOFTCAP>
+template <int M_TILES, bool OUT_F32, bool APPLY_SOFTCAP, bool STREAM_EF = true>
 __global__ void k_nvfp4_mma_v8(const uint8_t* __restrict__ codes,
                                const uint8_t* __restrict__ scales,
                                float scale2,
@@ -445,8 +445,8 @@ __global__ void k_nvfp4_mma_v8(const uint8_t* __restrict__ codes,
         const int xo = kv * 8;
         uint32_t w0[8] = {0,0,0,0,0,0,0,0};
         uint32_t w1[8] = {0,0,0,0,0,0,0,0};
-        if (c0) ld_v8_u32(c0 + (size_t)kv * 32, w0);
-        if (c1) ld_v8_u32(c1 + (size_t)kv * 32, w1);
+        if (c0) { if constexpr (STREAM_EF) ld_v8_ef_u32(c0 + (size_t)kv * 32, w0); else ld_v8_u32(c0 + (size_t)kv * 32, w0); }
+        if (c1) { if constexpr (STREAM_EF) ld_v8_ef_u32(c1 + (size_t)kv * 32, w1); else ld_v8_u32(c1 + (size_t)kv * 32, w1); }
         const uint32_t s0 = s0p ? __ldg(reinterpret_cast<const uint32_t*>(s0p + kb)) : 0u;
         const uint32_t s1 = s1p ? __ldg(reinterpret_cast<const uint32_t*>(s1p + kb)) : 0u;
         uint32_t sc0_a[4], sc1_a[4];
@@ -506,7 +506,7 @@ __device__ __forceinline__ int smx_slot(int r, int tid, int sub) {
 
 // SMEM-staged sm_110a W4A16 NVFP4 mma_f16 (NWARPS=4 -> 64 rows/CTA or NWARPS=8 -> 128 rows/CTA):
 // Pre-converted X_f16 (zero per-CTA BF16 ALU!) + conflict-free SMEM staging!
-template <int M_TILES, int NWARPS, bool OUT_F32, bool APPLY_SOFTCAP>
+template <int M_TILES, int NWARPS, bool OUT_F32, bool APPLY_SOFTCAP, bool STREAM_EF = true>
 __global__ void k_nvfp4_mma_v8_smem(const uint8_t* __restrict__ codes,
                                     const uint8_t* __restrict__ scales,
                                     float scale2,
@@ -557,8 +557,8 @@ __global__ void k_nvfp4_mma_v8_smem(const uint8_t* __restrict__ codes,
         const int kb = kv * 4;
         uint32_t w0[8] = {0,0,0,0,0,0,0,0};
         uint32_t w1[8] = {0,0,0,0,0,0,0,0};
-        if (c0) ld_v8_u32(c0 + (size_t)kv * 32, w0);
-        if (c1) ld_v8_u32(c1 + (size_t)kv * 32, w1);
+        if (c0) { if constexpr (STREAM_EF) ld_v8_ef_u32(c0 + (size_t)kv * 32, w0); else ld_v8_u32(c0 + (size_t)kv * 32, w0); }
+        if (c1) { if constexpr (STREAM_EF) ld_v8_ef_u32(c1 + (size_t)kv * 32, w1); else ld_v8_u32(c1 + (size_t)kv * 32, w1); }
         const uint32_t s0 = s0p ? __ldg(reinterpret_cast<const uint32_t*>(s0p + kb)) : 0u;
         const uint32_t s1 = s1p ? __ldg(reinterpret_cast<const uint32_t*>(s1p + kb)) : 0u;
         uint32_t sc0_a[4], sc1_a[4];
@@ -668,8 +668,8 @@ __global__ void k_nvfp4_mma_v8_2d(const uint8_t* __restrict__ codes,
         const int kb = kv * 4;
         uint32_t w0[8] = {0,0,0,0,0,0,0,0};
         uint32_t w1[8] = {0,0,0,0,0,0,0,0};
-        if (c0) ld_v8_u32(c0 + (size_t)kv * 32, w0);
-        if (c1) ld_v8_u32(c1 + (size_t)kv * 32, w1);
+        if (c0) ld_v8_ef_u32(c0 + (size_t)kv * 32, w0);
+        if (c1) ld_v8_ef_u32(c1 + (size_t)kv * 32, w1);
         const uint32_t s0 = s0p ? __ldg(reinterpret_cast<const uint32_t*>(s0p + kb)) : 0u;
         const uint32_t s1 = s1p ? __ldg(reinterpret_cast<const uint32_t*>(s1p + kb)) : 0u;
         uint32_t sc0_a[4], sc1_a[4];
@@ -770,8 +770,8 @@ __global__ void k_nvfp4_lm_head_partial_argmax(const uint8_t* __restrict__ codes
         const int kb = kv * 4;
         uint32_t w0[8] = {0,0,0,0,0,0,0,0};
         uint32_t w1[8] = {0,0,0,0,0,0,0,0};
-        if (c0) ld_v8_u32(c0 + (size_t)kv * 32, w0);
-        if (c1) ld_v8_u32(c1 + (size_t)kv * 32, w1);
+        if (c0) ld_v8_ef_u32(c0 + (size_t)kv * 32, w0);
+        if (c1) ld_v8_ef_u32(c1 + (size_t)kv * 32, w1);
         const uint32_t s0 = s0p ? __ldg(reinterpret_cast<const uint32_t*>(s0p + kb)) : 0u;
         const uint32_t s1 = s1p ? __ldg(reinterpret_cast<const uint32_t*>(s1p + kb)) : 0u;
         uint32_t sc0_a[4], sc1_a[4];
@@ -898,7 +898,7 @@ __global__ void k_reduce_partial_argmax(const float* __restrict__ part_v,
 }
 
 // SMEM-staged Fused NVFP4 Gate + Up + SiLU (M = 2..32): pre-converted X_f16 staged ONCE for Gate & Up!
-template <int M_TILES, int NWARPS = 4>
+template <int M_TILES, int NWARPS = 4, bool STREAM_EF = true>
 __global__ void k_nvfp4_mma_silu_gate_up_smem(const uint8_t* __restrict__ wg_c,
                                               const uint8_t* __restrict__ wg_s,
                                               float wg_s2,
@@ -946,8 +946,8 @@ __global__ void k_nvfp4_mma_silu_gate_up_smem(const uint8_t* __restrict__ wg_c,
                         int kv, int kb, float (&acc)[M_TILES][4]) {
         uint32_t w0[8] = {0,0,0,0,0,0,0,0};
         uint32_t w1[8] = {0,0,0,0,0,0,0,0};
-        if (c0) ld_v8_u32(c0 + (size_t)kv * 32, w0);
-        if (c1) ld_v8_u32(c1 + (size_t)kv * 32, w1);
+        if (c0) { if constexpr (STREAM_EF) ld_v8_ef_u32(c0 + (size_t)kv * 32, w0); else ld_v8_u32(c0 + (size_t)kv * 32, w0); }
+        if (c1) { if constexpr (STREAM_EF) ld_v8_ef_u32(c1 + (size_t)kv * 32, w1); else ld_v8_u32(c1 + (size_t)kv * 32, w1); }
         const uint32_t s0 = s0p ? __ldg(reinterpret_cast<const uint32_t*>(s0p + kb)) : 0u;
         const uint32_t s1 = s1p ? __ldg(reinterpret_cast<const uint32_t*>(s1p + kb)) : 0u;
         uint32_t sc0_a[4], sc1_a[4];
@@ -1015,7 +1015,7 @@ __global__ void k_nvfp4_mma_silu_gate_up_smem(const uint8_t* __restrict__ wg_c,
 }
 
 // Low-Reg Sequential 256-Bit (v8.u32) Fused NVFP4 Gate + Up + SiLU (M = 1, 0 SMEM, 0 barriers!)
-template <int M_TILES>
+template <int M_TILES, bool STREAM_EF = true>
 __global__ void k_nvfp4_mma_silu_gate_up_v8(const uint8_t* __restrict__ wg_c,
                                             const uint8_t* __restrict__ wg_s,
                                             float wg_s2,
@@ -1058,8 +1058,8 @@ __global__ void k_nvfp4_mma_silu_gate_up_v8(const uint8_t* __restrict__ wg_c,
             const int xo = kv * 8;
             uint32_t w0[8] = {0,0,0,0,0,0,0,0};
             uint32_t w1[8] = {0,0,0,0,0,0,0,0};
-            if (c0) ld_v8_u32(c0 + (size_t)kv * 32, w0);
-            if (c1) ld_v8_u32(c1 + (size_t)kv * 32, w1);
+            if (c0) { if constexpr (STREAM_EF) ld_v8_ef_u32(c0 + (size_t)kv * 32, w0); else ld_v8_u32(c0 + (size_t)kv * 32, w0); }
+            if (c1) { if constexpr (STREAM_EF) ld_v8_ef_u32(c1 + (size_t)kv * 32, w1); else ld_v8_u32(c1 + (size_t)kv * 32, w1); }
             const uint32_t s0 = s0p ? __ldg(reinterpret_cast<const uint32_t*>(s0p + kb)) : 0u;
             const uint32_t s1 = s1p ? __ldg(reinterpret_cast<const uint32_t*>(s1p + kb)) : 0u;
             uint32_t sc0_a[4], sc1_a[4];
@@ -4674,35 +4674,41 @@ __global__ void k_compact_aux_inplace(__nv_bfloat16* __restrict__ aux_concat,
     }
 }
 
+template <bool OUT_F32, bool APPLY_SOFTCAP, bool STREAM_EF>
+void launch_nvfp4_smallm_ef(const Nvfp4Mat& W, const __half* x_f16, void* Y, int M, cudaStream_t st) {
+    if (M == 1) {
+        const int g4 = (W.N + 63) / 64;
+        k_nvfp4_mma_v8<1, OUT_F32, APPLY_SOFTCAP, STREAM_EF><<<g4, 128, 0, st>>>(W.codes, W.scales, W.scale2, x_f16, Y, M, W.N, W.K);
+    } else if (M <= 48) {
+        const bool use_8w = (M >= 8) && (M <= 16 || W.N >= 16384 || W.K >= 16384);
+        if (use_8w) {
+            const int g8 = (W.N + 127) / 128;
+            if (M <= 8)       k_nvfp4_mma_v8_smem<1, 8, OUT_F32, APPLY_SOFTCAP, STREAM_EF><<<g8, 256, 0, st>>>(W.codes, W.scales, W.scale2, x_f16, Y, M, W.N, W.K);
+            else if (M <= 16) k_nvfp4_mma_v8_smem<2, 8, OUT_F32, APPLY_SOFTCAP, STREAM_EF><<<g8, 256, 0, st>>>(W.codes, W.scales, W.scale2, x_f16, Y, M, W.N, W.K);
+            else if (M <= 32) k_nvfp4_mma_v8_smem<4, 8, OUT_F32, APPLY_SOFTCAP, STREAM_EF><<<g8, 256, 0, st>>>(W.codes, W.scales, W.scale2, x_f16, Y, M, W.N, W.K);
+            else              k_nvfp4_mma_v8_smem<6, 8, OUT_F32, APPLY_SOFTCAP, STREAM_EF><<<g8, 256, 0, st>>>(W.codes, W.scales, W.scale2, x_f16, Y, M, W.N, W.K);
+        } else {
+            const int g4 = (W.N + 63) / 64;
+            if (M <= 8)       k_nvfp4_mma_v8_smem<1, 4, OUT_F32, APPLY_SOFTCAP, STREAM_EF><<<g4, 128, 0, st>>>(W.codes, W.scales, W.scale2, x_f16, Y, M, W.N, W.K);
+            else if (M <= 16) k_nvfp4_mma_v8_smem<2, 4, OUT_F32, APPLY_SOFTCAP, STREAM_EF><<<g4, 128, 0, st>>>(W.codes, W.scales, W.scale2, x_f16, Y, M, W.N, W.K);
+            else if (M <= 32) k_nvfp4_mma_v8_smem<4, 4, OUT_F32, APPLY_SOFTCAP, STREAM_EF><<<g4, 128, 0, st>>>(W.codes, W.scales, W.scale2, x_f16, Y, M, W.N, W.K);
+            else              k_nvfp4_mma_v8_smem<6, 4, OUT_F32, APPLY_SOFTCAP, STREAM_EF><<<g4, 128, 0, st>>>(W.codes, W.scales, W.scale2, x_f16, Y, M, W.N, W.K);
+        }
+    } else {
+        const int g4 = (W.N + 63) / 64;
+        k_nvfp4_mma_v8<8, OUT_F32, APPLY_SOFTCAP, STREAM_EF><<<g4, 128, 0, st>>>(W.codes, W.scales, W.scale2, x_f16, Y, M, W.N, W.K);
+    }
+}
+
 template <bool OUT_F32, bool APPLY_SOFTCAP>
 void dispatch_nvfp4_smallm(const Nvfp4Mat& W, const __nv_bfloat16* X, void* Y, int M,
                            void* scratch, cudaStream_t st) {
     auto* x_f16 = static_cast<__half*>(scratch);
     const int n_u4 = (M * W.K) >> 3;
     k_bf16_to_f16_clamped<<<(n_u4 + 255) / 256, 256, 0, st>>>(X, x_f16, n_u4);
-    if (M == 1) {
-        const int g4 = (W.N + 63) / 64;
-        k_nvfp4_mma_v8<1, OUT_F32, APPLY_SOFTCAP><<<g4, 128, 0, st>>>(W.codes, W.scales, W.scale2, x_f16, Y, M, W.N, W.K);
-    } else if (M <= 48) {
-        // Use 8-warp (128 rows/CTA -> 2x less X_f16 traffic) where wave occupancy wins (M <= 16 or large N/K >= 16384)
-        const bool use_8w = (M >= 8) && (M <= 16 || W.N >= 16384 || W.K >= 16384);
-        if (use_8w) {
-            const int g8 = (W.N + 127) / 128;
-            if (M <= 8)       k_nvfp4_mma_v8_smem<1, 8, OUT_F32, APPLY_SOFTCAP><<<g8, 256, 0, st>>>(W.codes, W.scales, W.scale2, x_f16, Y, M, W.N, W.K);
-            else if (M <= 16) k_nvfp4_mma_v8_smem<2, 8, OUT_F32, APPLY_SOFTCAP><<<g8, 256, 0, st>>>(W.codes, W.scales, W.scale2, x_f16, Y, M, W.N, W.K);
-            else if (M <= 32) k_nvfp4_mma_v8_smem<4, 8, OUT_F32, APPLY_SOFTCAP><<<g8, 256, 0, st>>>(W.codes, W.scales, W.scale2, x_f16, Y, M, W.N, W.K);
-            else              k_nvfp4_mma_v8_smem<6, 8, OUT_F32, APPLY_SOFTCAP><<<g8, 256, 0, st>>>(W.codes, W.scales, W.scale2, x_f16, Y, M, W.N, W.K);
-        } else {
-            const int g4 = (W.N + 63) / 64;
-            if (M <= 8)       k_nvfp4_mma_v8_smem<1, 4, OUT_F32, APPLY_SOFTCAP><<<g4, 128, 0, st>>>(W.codes, W.scales, W.scale2, x_f16, Y, M, W.N, W.K);
-            else if (M <= 16) k_nvfp4_mma_v8_smem<2, 4, OUT_F32, APPLY_SOFTCAP><<<g4, 128, 0, st>>>(W.codes, W.scales, W.scale2, x_f16, Y, M, W.N, W.K);
-            else if (M <= 32) k_nvfp4_mma_v8_smem<4, 4, OUT_F32, APPLY_SOFTCAP><<<g4, 128, 0, st>>>(W.codes, W.scales, W.scale2, x_f16, Y, M, W.N, W.K);
-            else              k_nvfp4_mma_v8_smem<6, 4, OUT_F32, APPLY_SOFTCAP><<<g4, 128, 0, st>>>(W.codes, W.scales, W.scale2, x_f16, Y, M, W.N, W.K);
-        }
-    } else {
-        const int g4 = (W.N + 63) / 64;
-        k_nvfp4_mma_v8<8, OUT_F32, APPLY_SOFTCAP><<<g4, 128, 0, st>>>(W.codes, W.scales, W.scale2, x_f16, Y, M, W.N, W.K);
-    }
+    const bool big_target = ((size_t)W.N * (size_t)W.K) >= (32ull << 20);
+    if (big_target) launch_nvfp4_smallm_ef<OUT_F32, APPLY_SOFTCAP, true>(W, x_f16, Y, M, st);
+    else            launch_nvfp4_smallm_ef<OUT_F32, APPLY_SOFTCAP, false>(W, x_f16, Y, M, st);
 }
 
 } // namespace
@@ -4890,10 +4896,18 @@ void nvfp4_silu_gate_up(const Nvfp4Mat& Wg, const Nvfp4Mat& Wu,
         const int n_u4 = (M * Wg.K) >> 3;
         k_bf16_to_f16_clamped<<<(n_u4 + 255) / 256, 256, 0, st>>>(X, x_f16, n_u4);
         const int g4 = (Wg.N + 63) / 64;
-        if (M == 1)       k_nvfp4_mma_silu_gate_up_v8<1><<<g4, 128, 0, st>>>(Wg.codes, Wg.scales, Wg.scale2, Wu.codes, Wu.scales, Wu.scale2, x_f16, Y, M, Wg.N, Wg.K);
-        else if (M <= 8)  k_nvfp4_mma_silu_gate_up_smem<1, 4><<<g4, 128, 0, st>>>(Wg.codes, Wg.scales, Wg.scale2, Wu.codes, Wu.scales, Wu.scale2, x_f16, Y, M, Wg.N, Wg.K);
-        else if (M <= 16) k_nvfp4_mma_silu_gate_up_smem<2, 4><<<g4, 128, 0, st>>>(Wg.codes, Wg.scales, Wg.scale2, Wu.codes, Wu.scales, Wu.scale2, x_f16, Y, M, Wg.N, Wg.K);
-        else              k_nvfp4_mma_silu_gate_up_smem<4, 4><<<g4, 128, 0, st>>>(Wg.codes, Wg.scales, Wg.scale2, Wu.codes, Wu.scales, Wu.scale2, x_f16, Y, M, Wg.N, Wg.K);
+        const bool big_target = ((size_t)Wg.N * (size_t)Wg.K) >= (32ull << 20);
+        if (big_target) {
+            if (M == 1)       k_nvfp4_mma_silu_gate_up_v8<1, true><<<g4, 128, 0, st>>>(Wg.codes, Wg.scales, Wg.scale2, Wu.codes, Wu.scales, Wu.scale2, x_f16, Y, M, Wg.N, Wg.K);
+            else if (M <= 8)  k_nvfp4_mma_silu_gate_up_smem<1, 4, true><<<g4, 128, 0, st>>>(Wg.codes, Wg.scales, Wg.scale2, Wu.codes, Wu.scales, Wu.scale2, x_f16, Y, M, Wg.N, Wg.K);
+            else if (M <= 16) k_nvfp4_mma_silu_gate_up_smem<2, 4, true><<<g4, 128, 0, st>>>(Wg.codes, Wg.scales, Wg.scale2, Wu.codes, Wu.scales, Wu.scale2, x_f16, Y, M, Wg.N, Wg.K);
+            else              k_nvfp4_mma_silu_gate_up_smem<4, 4, true><<<g4, 128, 0, st>>>(Wg.codes, Wg.scales, Wg.scale2, Wu.codes, Wu.scales, Wu.scale2, x_f16, Y, M, Wg.N, Wg.K);
+        } else {
+            if (M == 1)       k_nvfp4_mma_silu_gate_up_v8<1, false><<<g4, 128, 0, st>>>(Wg.codes, Wg.scales, Wg.scale2, Wu.codes, Wu.scales, Wu.scale2, x_f16, Y, M, Wg.N, Wg.K);
+            else if (M <= 8)  k_nvfp4_mma_silu_gate_up_smem<1, 4, false><<<g4, 128, 0, st>>>(Wg.codes, Wg.scales, Wg.scale2, Wu.codes, Wu.scales, Wu.scale2, x_f16, Y, M, Wg.N, Wg.K);
+            else if (M <= 16) k_nvfp4_mma_silu_gate_up_smem<2, 4, false><<<g4, 128, 0, st>>>(Wg.codes, Wg.scales, Wg.scale2, Wu.codes, Wu.scales, Wu.scale2, x_f16, Y, M, Wg.N, Wg.K);
+            else              k_nvfp4_mma_silu_gate_up_smem<4, 4, false><<<g4, 128, 0, st>>>(Wg.codes, Wg.scales, Wg.scale2, Wu.codes, Wu.scales, Wu.scale2, x_f16, Y, M, Wg.N, Wg.K);
+        }
         return;
     }
     __nv_bfloat16* g_buf = tmp_gate_up;
@@ -5095,6 +5109,12 @@ void bf16_linear(const __nv_bfloat16* W, const __nv_bfloat16* X, __nv_bfloat16* 
                  int M, int N, int K, cudaStream_t st) {
     if (M <= 0) return;
     lt_bf16_gemm(W, X, Y, M, N, K, st);
+}
+
+void bf16_linear_alpha(const __nv_bfloat16* W, const __nv_bfloat16* X, __nv_bfloat16* Y,
+                       int M, int N, int K, float alpha, cudaStream_t st) {
+    if (M <= 0) return;
+    lt_bf16_gemm(W, X, Y, M, N, K, st, -1, alpha);
 }
 
 void rmsnorm_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, __nv_bfloat16* Y,

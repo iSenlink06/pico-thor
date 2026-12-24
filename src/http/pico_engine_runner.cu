@@ -1,5 +1,4 @@
 #include "pico_engine_runner.cuh"
-#include "../pp_pipeline.cuh"
 
 #include <cuda_runtime.h>
 
@@ -28,9 +27,7 @@ PicoEngineRunner::PicoEngineRunner(pico::Engine& eng, std::string alias)
     const auto& cfg = eng_.config();
     info_.model_dir = cfg.target_dir;
     info_.alias = std::move(alias);
-    info_.version = "0.12.0-cpp";
-    info_.pp_stage = pico::pp_active_stage();
-    info_.pp_split = (info_.pp_stage > 0) ? pico::pp_active_split_layer() : 0;
+    info_.version = "0.11.0-cpp";
     info_.max_slots = cfg.max_slots;
     info_.max_context = cfg.max_context;
     info_.enable_dflash = cfg.enable_dflash && eng_.weights().dflash2.loaded;
@@ -65,17 +62,12 @@ PicoEngineRunner::PicoEngineRunner(pico::Engine& eng, std::string alias)
         cached_tel_.gpu_mem_total = static_cast<uint64_t>(total_b);
         cached_tel_.gpu_mem_used = (total_b > free_b) ? static_cast<uint64_t>(total_b - free_b) : 0;
     }
-    // Qwen4-35B-A3B NVFP4 routed experts + shared experts (~18.2 GiB resident in VRAM; half in PP=2 Stage 2)
+    // Qwen4-35B-A3B NVFP4 routed experts + shared experts (~18.2 GiB resident in VRAM)
     cached_tel_.gpu_vram_experts = 18200ULL * 1024 * 1024;
-    // QSA KV + indexer pool across max_slots x max_context (10 QSA layers standalone, 5 QSA layers per stage in PP=2)
+    // QSA KV + indexer pool across max_slots x max_context
     const uint64_t kv_bytes_per_tok = (cfg.kv_dtype == pico::KvDType::BF16) ? 21760ULL : 11520ULL;
     cached_tel_.gpu_vram_kv = static_cast<uint64_t>(cfg.max_slots) *
                               static_cast<uint64_t>(cfg.max_context) * kv_bytes_per_tok;
-    if (info_.pp_stage == 2) {
-        const int n_res_layers = std::max(1, pico::kLayers - std::max(0, info_.pp_split - 1));
-        cached_tel_.gpu_vram_experts = (cached_tel_.gpu_vram_experts * static_cast<uint64_t>(n_res_layers)) / pico::kLayers;
-        cached_tel_.gpu_vram_kv /= 2;
-    }
 }
 
 PicoEngineRunner::~PicoEngineRunner() {
@@ -122,6 +114,21 @@ void PicoEngineRunner::end_prep() {
         notify = (prep_inflight_ == 0);
     }
     if (notify) q_cv_.notify_one();
+}
+
+NllEvalResponse PicoEngineRunner::eval_nll(NllEvalRequest req) {
+    if (!alive_.load(std::memory_order_acquire)) {
+        NllEvalResponse r; r.error = "engine runner stopped"; return r;
+    }
+    PendingNll pn;
+    pn.req = std::move(req);
+    auto fut = pn.prom.get_future();
+    {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        nll_queue_.push_back(std::move(pn));
+    }
+    q_cv_.notify_one();
+    return fut.get();
 }
 
 void PicoEngineRunner::flush_cache() {
@@ -220,18 +227,14 @@ void PicoEngineRunner::refresh_telemetry_locked(
     }
 
     cached_tel_.slots = last_slot_snap_;
-    const double pp_pf_tps  = (info_.pp_stage == 2) ? pico::pp_live_prefill_tps(n_prefill > 0) : 0.0;
-    const double pp_dec_tps = (info_.pp_stage == 2) ? pico::pp_live_decode_tps(n_decode > 0) : 0.0;
     if (n_decode > 0) {
         cached_tel_.live_state = "generating";
-        cached_tel_.live_tok_s = (pp_dec_tps > 0.0) ? pp_dec_tps : agg_dec_tps;
-        cached_tel_.live_prefill_tok_s = (n_prefill > 0)
-            ? ((pp_pf_tps > 0.0) ? pp_pf_tps : (agg_pf_tps / n_prefill))
-            : 0.0;
+        cached_tel_.live_tok_s = agg_dec_tps;
+        cached_tel_.live_prefill_tok_s = (n_prefill > 0) ? (agg_pf_tps / n_prefill) : 0.0;
     } else if (n_prefill > 0) {
         cached_tel_.live_state = "reading";
         cached_tel_.live_tok_s = 0.0;
-        cached_tel_.live_prefill_tok_s = (pp_pf_tps > 0.0) ? pp_pf_tps : (agg_pf_tps / n_prefill);
+        cached_tel_.live_prefill_tok_s = agg_pf_tps / n_prefill;
     } else {
         cached_tel_.live_state = "idle";
         cached_tel_.live_tok_s = 0.0;
@@ -319,13 +322,13 @@ void PicoEngineRunner::worker_loop() {
         std::vector<PendingJob> to_admit;
         {
             std::unique_lock<std::mutex> lk(q_mu_);
-            if (running.empty() && queue_.empty() && !flush_requested_) {
+            if (running.empty() && queue_.empty() && nll_queue_.empty() && !flush_requested_) {
                 update_busy(0.0);
                 lk.unlock();
                 refresh_telemetry_locked(running, last_gpu_busy_ratio);
                 lk.lock();
                 q_cv_.wait_for(lk, std::chrono::milliseconds(200), [&]() {
-                    return !queue_.empty() || flush_requested_ || stop_.load(std::memory_order_acquire);
+                    return !queue_.empty() || !nll_queue_.empty() || flush_requested_ || stop_.load(std::memory_order_acquire);
                 });
             }
             if (stop_.load(std::memory_order_acquire)) break;
@@ -336,6 +339,26 @@ void PicoEngineRunner::worker_loop() {
                 es.finish_reason = "cancelled";
                 queue_.front().stream->finish(std::move(es));
                 queue_.pop_front();
+            }
+
+            // Handle synchronous NLL requests safely once active slots are idle
+            if (!nll_queue_.empty() && running.empty()) {
+                PendingNll pn = std::move(nll_queue_.front());
+                nll_queue_.pop_front();
+                lk.unlock();
+                auto nr = eng_.eval_nll(pn.req.token_ids, pn.req.eval_start, pn.req.per_token);
+                NllEvalResponse out;
+                out.ok           = nr.ok;
+                out.error        = std::move(nr.error);
+                out.total_tokens = nr.total_tokens;
+                out.eval_tokens  = nr.eval_tokens;
+                out.sum_nll      = nr.sum_nll;
+                out.mean_nll     = nr.mean_nll;
+                out.ppl          = nr.ppl;
+                out.elapsed_ms   = nr.elapsed_ms;
+                out.token_nlls   = std::move(nr.token_nlls);
+                pn.prom.set_value(std::move(out));
+                lk.lock();
             }
 
             // Handle /flush_cache safely once all running jobs finish
@@ -484,11 +507,7 @@ void PicoEngineRunner::worker_loop() {
                 return raw_job->stream->push_token(tok);
             };
 
-            if (info_.pp_stage == 2) {
-                pico::PdBench::init_session(eng_, job->sess, sid);
-            } else {
-                eng_.start_session(job->sess, sid, /*allow_prefix_cache=*/true);
-            }
+            eng_.start_session(job->sess, sid, /*allow_prefix_cache=*/true);
             job->stream->update_prefill_live(job->sess.stats.cached_tokens, job->sess.prefill_off, 0.0);
             running.push_back(std::move(job));
         }
@@ -501,7 +520,8 @@ void PicoEngineRunner::worker_loop() {
             continue;
         }
 
-        // 3. Unified Variable-Length Packed Prefill + Decode (Pillar 2 / Dual-Thor PP=2 Stage 2):
+        // 3. Unified Variable-Length Packed Prefill + Decode (Pillar 2):
+        //    Packs ALL pending prefills + ALL active decoders into ONE shared target forward!
         std::vector<pico::Engine::ActiveSession*> prefills, decs;
         prefills.reserve(running.size());
         decs.reserve(running.size());
@@ -509,34 +529,6 @@ void PicoEngineRunner::worker_loop() {
             if (j->stream->is_cancelled()) continue;
             if (j->sess.phase == pico::Engine::ActiveSession::Phase::PREFILL)     prefills.push_back(&j->sess);
             else if (j->sess.phase == pico::Engine::ActiveSession::Phase::DECODE) decs.push_back(&j->sess);
-        }
-
-        if (info_.pp_stage == 2) {
-            auto t_step0 = std::chrono::steady_clock::now();
-            pico::PdBench::pump(
-                eng_,
-                prefills,
-                decs,
-                [&]() {
-                    auto now_ts = std::chrono::steady_clock::now();
-                    update_busy(std::chrono::duration<double>(now_ts - t_step0).count());
-                    t_step0 = now_ts;
-                    refresh_telemetry_locked(running, last_gpu_busy_ratio);
-                },
-                [&]() -> bool {
-                    if (stop_.load(std::memory_order_acquire)) return true;
-                    for (auto& j : running) {
-                        if (j->stream->is_cancelled()) return true;
-                    }
-                    std::lock_guard<std::mutex> lk(q_mu_);
-                    return flush_requested_ ||
-                           (!queue_.empty() && static_cast<int>(running.size()) < eng_.config().max_slots);
-                });
-            update_busy(std::chrono::duration<double>(std::chrono::steady_clock::now() - t_step0).count());
-            sweep_cancels();
-            reap_done();
-            refresh_telemetry_locked(running, last_gpu_busy_ratio);
-            continue;
         }
 
         const bool had_decs = !decs.empty();

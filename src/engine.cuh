@@ -6,6 +6,7 @@
 #include "antiloop.hpp"
 #include "weights.cuh"
 #include "kv_l2_cache.cuh"
+#include "paged_kv.cuh"
 #include "kernels/dense.cuh"
 #include "kernels/hc4.cuh"
 #include "kernels/ple.cuh"
@@ -37,6 +38,8 @@ struct EngineConfig {
     bool       enable_vision = true;
     double     kv_ram_cache_gb   = 0.0;  // Optional L2 compact GPU-RAM prefix cache in GiB (0 = disabled by default!)
     int        kv_ram_min_tokens = 4096; // Minimum checkpoint tokens eligible for L2-RAM offload
+    bool       enable_paged_kv   = true; // 64-tok dynamic PagedKvPool + 128-tok Radix CoW tree
+    int        kv_pool_tokens    = 0;    // 0 = auto size from free VRAM (keeping >= 2.5 GiB headroom)
 };
 
 struct VisionImageInput {
@@ -125,6 +128,7 @@ struct PrefixCheckpoint {
     GpuBuf qsa_idx_tail; // [10, 4, 128] BF16       = 10 KiB
     GpuBuf df_k_ring;    // [5, kDfRingCap, 2, 128] BF16 (only allocated if has_df_ring)
     GpuBuf df_v_ring;    // [5, kDfRingCap, 2, 128] BF16 (only allocated if has_df_ring)
+    std::vector<int32_t> kv_pages; // PagedKvPool retained page IDs at `pos`
 };
 
 struct SlotState {
@@ -140,7 +144,11 @@ struct SlotState {
     GpuBuf gdn_S;           // [30, 32, 128, 128] FP32 = 60 MiB
     GpuBuf gdn_conv;        // [30, 3, 8192] BF16 = 1.41 MiB
     GpuBuf ple_conv;        // [9, 8192] BF16 = 144 KiB
-    GpuBuf qsa_kv_pool;     // 10 QSA layers KV + Indexer compressed K + tails
+    GpuBuf qsa_kv_pool;     // Legacy linear QSA KV pool (only when --no-paged-kv)
+    GpuBuf qsa_idx_tail_pool; // Per-slot idx_k_tail + idx_k_verify_raw (~35 KiB) when paged KV enabled
+    GpuBuf d_kv_page_table; // Device page table [(max_ctx+63)>>6] I32
+    std::vector<int32_t> kv_pages; // Host copy of physical page IDs
+    PagedKvPool* paged_pool = nullptr;
     QsaLayerCache qsa_cache[kQsaLayers];
 
     GpuBuf df_k_ring;       // [5, kDfRingCap, 2, 128] BF16 = 5.04 MiB
@@ -165,8 +173,6 @@ struct SlotState {
 };
 
 class Engine {
-    friend struct PdBench;
-    friend struct PpImpl;
 public:
     Engine() = default;
     ~Engine();
@@ -371,6 +377,19 @@ public:
     bool run_ddtree_audit(const std::vector<int32_t>& prompt_ids);
     void run_profile(int prefill_len);
 
+    struct NllResult {
+        bool               ok = false;
+        std::string        error;
+        int                total_tokens = 0;
+        int                eval_tokens = 0;
+        double             sum_nll = 0.0;
+        double             mean_nll = 0.0;
+        double             ppl = 0.0;
+        double             elapsed_ms = 0.0;
+        std::vector<float> token_nlls;
+    };
+    NllResult eval_nll(const std::vector<int32_t>& token_ids, int eval_start = 1, bool want_per_token = false);
+
     void set_dflash_enabled(bool en) { cfg_.enable_dflash = en; }
     void set_token_class_table(const TokenClassTable* tbl) { tok_class_tbl_ = tbl; }
     const TokenClassTable* token_class_table() const { return tok_class_tbl_; }
@@ -379,21 +398,6 @@ public:
     KvL2Stats l2_cache_stats() const { return l2_cache_.stats(); }
 
 private:
-    void forward_pp(int stage,
-                    SlotState& slot,
-                    const int32_t* h_tokens,
-                    int T,
-                    int pos_start,
-                    bool update_state,
-                    bool capture_aux,
-                    bool compute_logits,
-                    bool logits_last_only,
-                    const uint16_t* preloaded_ple_host = nullptr,
-                    const ActiveSession* vis_sess = nullptr,
-                    const std::function<void()>& after_ple_cb = nullptr,
-                    const std::function<void()>& before_ple_cb = nullptr,
-                    int aux_start = 0);
-
     // Forward a contiguous span of tokens [0..T-1] for `slot` at `pos_start`.
     // If preloaded_ple_host != nullptr: uses pre-fetched PLE BF16 embeddings directly (0ms disk stall!).
     void forward_target(SlotState& slot,
@@ -488,6 +492,7 @@ private:
                               const std::vector<int32_t>& prompt_ids,
                               const std::vector<VisionImageInput>* images = nullptr) const;
     int  slot_max_ckpt_pos(const SlotState& slot) const;
+    bool ensure_slot_kv(SlotState& slot, int write_pos, int needed_pos);
     void save_checkpoint(SlotState& slot, int ckpt_idx, int pos, bool save_df_ring, int df_valid_from,
                          bool is_sticky_sys = false);
     void restore_checkpoint(SlotState& slot, int ckpt_idx, bool restore_df_ring);
@@ -502,9 +507,11 @@ private:
     void sync_session_penalties(ActiveSession& s, int batch_lane);
     void clear_batch_penalties(int B);
 
-    EngineConfig cfg_;
-    ModelWeights weights_;
-    KvL2Cache    l2_cache_;
+    EngineConfig  cfg_;
+    ModelWeights  weights_;
+    KvL2Cache     l2_cache_;
+    PagedKvPool   paged_kv_;
+    GlobalSpecMem spec_mem_;
     int          slot_tip_ckpts_    = kSlotTipCkpts;
     int          slot_anchor_ckpts_ = kSlotAnchorCkpts;
     int          slot_total_ckpts_  = kSlotTotalCkpts;

@@ -15,6 +15,7 @@
 namespace pico {
 
 struct SlotState;
+class  PagedKvPool;
 
 struct KvL2Config {
     size_t  ram_cache_bytes = 0;      // 0 = disabled (default)
@@ -67,7 +68,10 @@ public:
     bool save_evicted(const SlotState& slot,
                       int ck_idx,
                       cudaStream_t stream,
-                      uint64_t pin_hash = 0);
+                      uint64_t pin_hash = 0,
+                      PagedKvPool* paged_kv = nullptr,
+                      void* stage_ptr = nullptr,
+                      size_t stage_bytes = 0);
 
     // Bit-exact restore of matched entry into `dst_slot`. Returns true on success.
     bool restore_match(const KvL2Match& match,
@@ -75,7 +79,10 @@ public:
                        bool restore_df_ring,
                        cudaStream_t stream,
                        bool& out_df_restored,
-                       int& out_df_valid_from);
+                       int& out_df_valid_from,
+                       PagedKvPool* paged_kv = nullptr,
+                       void* stage_ptr = nullptr,
+                       size_t stage_bytes = 0);
 
     void clear();
     KvL2Stats stats() const;

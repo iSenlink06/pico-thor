@@ -250,6 +250,12 @@ void lm_head_argmax_f32(cublasHandle_t cublas,
                         float* fallback_logits,
                         cudaStream_t stream);
 
+// Build Certified 4-bit NVFP4 mirror + Cauchy-Schwarz error bounds for 0-ULP lm_head_argmax_f32.
+bool cert_build_nvfp4_lm_head(DenseMat& lm_head,
+                              void* (*alloc_fn)(void*, size_t),
+                              void* alloc_ctx,
+                              cudaStream_t stream);
+
 // Fused Persistent N_TILE=128 LM head + Exact Top-16 (0 DRAM logits written/read for DFlash2 FP8 M<=64!).
 // tmp_vals/tmp_ids: >= M * 128 * 16 floats/ints; fallback_logits: [M, V] if non-FP8 or M>64.
 // Optional d_vocab_plan (device pointer, e.g. &d_meta->df_vocab): restricts DFlash2 draft scan to

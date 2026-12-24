@@ -49,7 +49,30 @@ constexpr int32_t kTokEom      = 200007; // <|eom|>
 constexpr int32_t kTokEot      = 200008; // <|eot|>
 constexpr int32_t kTokPad      = 200018; // <|finetune_right_pad|>
 constexpr int32_t kTokStart    = 200022; // <|start|>
-constexpr int32_t kTokMessage  = 200023; // <|message|>
+constexpr int32_t kTokMessage    = 200023; // <|message|>
+constexpr int32_t kTokImageStart = 200080; // <|image_start|>
+constexpr int32_t kTokImageEnd   = 200081; // <|image_end|>
+constexpr int32_t kTokVideo      = 200091; // <|video|>
+constexpr int32_t kTokPatch      = 200092; // <|patch|>
+
+// Native ViT-G/14 Vision Tower + Adapter + Projection (Muse-Glimmer-1.5)
+constexpr int kVisLayers      = 50;
+constexpr int kVisHidden      = 1536;
+constexpr int kVisInter       = 8960;
+constexpr int kVisHeads       = 16;
+constexpr int kVisHeadDim     = 96;
+constexpr int kVisPatch       = 14;
+constexpr int kVisTemporal    = 2;
+constexpr int kVisMerge       = 2;
+
+constexpr int kVisWindowSize  = 32;
+constexpr int kVisPosGrid     = 32;
+constexpr float kVisEps       = 1e-5f;
+constexpr float kVisRopeTheta = 10000.0f;
+constexpr int kVisOutHidden   = 6144; // 1536 * 4
+constexpr int kVisProjHidden  = 4096;
+
+inline constexpr bool is_vis_full_layer(int l) { return ((l & 3) == 3) || (l == kVisLayers - 1); }
 
 // DFlash-2 Assistant (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)
 constexpr int kDfLayers        = 5;
@@ -262,6 +285,53 @@ __device__ __forceinline__ void ld_v8_u32(const void* ptr, uint32_t (&out)[8]) {
                  : "=r"(out[0]), "=r"(out[1]), "=r"(out[2]), "=r"(out[3]),
                    "=r"(out[4]), "=r"(out[5]), "=r"(out[6]), "=r"(out[7])
                  : "l"(ptr));
+#else
+    const uint4* p = reinterpret_cast<const uint4*>(ptr);
+    uint4 a = __ldg(p + 0), b = __ldg(p + 1);
+    out[0]=a.x; out[1]=a.y; out[2]=a.z; out[3]=a.w;
+    out[4]=b.x; out[5]=b.y; out[6]=b.z; out[7]=b.w;
+#endif
+}
+
+
+// Streaming weight L2 evict-first policy (keeps GDN S_state, activations, and KV L2-hot!)
+__device__ __forceinline__ uint64_t l2_evict_first_policy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t pol;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+#else
+    return 0ULL;
+#endif
+}
+
+__device__ __forceinline__ uint4 ld_u4_ef(const void* ptr, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm volatile(
+        "ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr), "l"(pol));
+    return v;
+#else
+    (void)pol;
+    return __ldg(reinterpret_cast<const uint4*>(ptr));
+#endif
+}
+
+__device__ __forceinline__ void ld_v8_ef_u32(const void* ptr, uint32_t (&out)[8]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile("ld.global.cs.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                 : "=r"(out[0]), "=r"(out[1]), "=r"(out[2]), "=r"(out[3]),
+                   "=r"(out[4]), "=r"(out[5]), "=r"(out[6]), "=r"(out[7])
+                 : "l"(ptr));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint64_t pol = l2_evict_first_policy();
+    const uint4* p = reinterpret_cast<const uint4*>(ptr);
+    uint4 a = ld_u4_ef(p + 0, pol);
+    uint4 b = ld_u4_ef(p + 1, pol);
+    out[0]=a.x; out[1]=a.y; out[2]=a.z; out[3]=a.w;
+    out[4]=b.x; out[5]=b.y; out[6]=b.z; out[7]=b.w;
 #else
     const uint4* p = reinterpret_cast<const uint4*>(ptr);
     uint4 a = __ldg(p + 0), b = __ldg(p + 1);

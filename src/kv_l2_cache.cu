@@ -1,5 +1,6 @@
 #include "kv_l2_cache.cuh"
 #include "engine.cuh"
+#include "paged_kv.cuh"
 
 #include <algorithm>
 #include <cstdio>
@@ -67,23 +68,25 @@ size_t build_checkpoint_segments(const SlotState& slot,
         }
     }
 
-    const int n_comp = pos >> 2;
-    for (int qi = 0; qi < kQsaLayers; ++qi) {
-        const QsaLayerCache& qc = slot.qsa_cache[qi];
-        if (kv_dtype == KvDType::FP8) {
-            const size_t kv_bytes = (size_t)pos * kQsaKVDim;
-            const size_t sc_bytes = (size_t)pos * kQsaKVHeads * sizeof(__half);
-            add(qc.k_fp8,   kv_bytes);
-            add(qc.v_fp8,   kv_bytes);
-            add(qc.k_scale, sc_bytes);
-            add(qc.v_scale, sc_bytes);
-        } else {
-            const size_t kv_bytes = (size_t)pos * kQsaKVDim * sizeof(__nv_bfloat16);
-            add(qc.k_bf16, kv_bytes);
-            add(qc.v_bf16, kv_bytes);
-        }
-        if (n_comp > 0) {
-            add(qc.idx_k_comp, (size_t)n_comp * kIdxHeadDim * sizeof(__nv_bfloat16));
+    if (slot.paged_pool == nullptr || !slot.paged_pool->enabled()) {
+        const int n_comp = pos >> 2;
+        for (int qi = 0; qi < kQsaLayers; ++qi) {
+            const QsaLayerCache& qc = slot.qsa_cache[qi];
+            if (kv_dtype == KvDType::FP8) {
+                const size_t kv_bytes = (size_t)pos * kQsaKVDim;
+                const size_t sc_bytes = (size_t)pos * kQsaKVHeads * sizeof(__half);
+                add(qc.k_fp8,   kv_bytes);
+                add(qc.v_fp8,   kv_bytes);
+                add(qc.k_scale, sc_bytes);
+                add(qc.v_scale, sc_bytes);
+            } else {
+                const size_t kv_bytes = (size_t)pos * kQsaKVDim * sizeof(__nv_bfloat16);
+                add(qc.k_bf16, kv_bytes);
+                add(qc.v_bf16, kv_bytes);
+            }
+            if (n_comp > 0) {
+                add(qc.idx_k_comp, (size_t)n_comp * kIdxHeadDim * sizeof(__nv_bfloat16));
+            }
         }
     }
 
@@ -191,7 +194,10 @@ KvL2Match KvL2Cache::find_best_match(const std::vector<int32_t>& prompt_ids,
 bool KvL2Cache::save_evicted(const SlotState& slot,
                              int ck_idx,
                              cudaStream_t stream,
-                             uint64_t pin_hash) {
+                             uint64_t pin_hash,
+                             PagedKvPool* paged_kv,
+                             void* stage_ptr,
+                             size_t stage_bytes) {
     if (!enabled() || ck_idx < 0 || ck_idx >= kSlotTotalCkpts) return false;
     const PrefixCheckpoint& ck = slot.ckpts[ck_idx];
     const int pos = ck.pos;
@@ -221,9 +227,23 @@ bool KvL2Cache::save_evicted(const SlotState& slot,
         }
     }
 
+    const bool use_paged = (paged_kv != nullptr && paged_kv->enabled());
+    if (use_paged && (!stage_ptr || stage_bytes < (16ULL << 20))) return false;
     std::vector<TensorSeg> segs;
-    const size_t payload_bytes = build_checkpoint_segments(
+    size_t payload_bytes = build_checkpoint_segments(
         slot, &ck, pos, cfg_.kv_dtype, save_df_ring, save_df_ring, segs);
+    const int n_pages = (pos + kQsaPageTokens - 1) >> kQsaPageShift;
+    constexpr size_t kPtReserve = 65536ULL;
+    size_t stage_avail = use_paged ? (stage_bytes - kPtReserve) : 0;
+    int chunk_pgs = use_paged ? paged_kv->max_chunk_pages(stage_avail) : 0;
+    if (use_paged) {
+        if ((int)ck.kv_pages.size() < n_pages) return false;
+        size_t qsa_layer_bytes = 0;
+        for (int p0 = 0; p0 < n_pages; p0 += chunk_pgs) {
+            qsa_layer_bytes += paged_kv->flat_chunk_bytes(pos, p0, std::min(chunk_pgs, n_pages - p0));
+        }
+        payload_bytes += qsa_layer_bytes * kQsaLayers;
+    }
     const int need_blocks = (int)((payload_bytes + kBlockBytes - 1) / kBlockBytes);
     if (need_blocks <= 0 || need_blocks > total_blocks_) {
         return false;
@@ -272,13 +292,11 @@ bool KvL2Cache::save_evicted(const SlotState& slot,
         free_blocks_.pop_back();
     }
 
-    // Stream all segments D2D into the claimed 16 MiB blocks
+    // Stream non-QSA segments (and linear QSA if !use_paged) into claimed 16 MiB blocks
     uint8_t* pool_base = pool_.as<uint8_t>();
     int blk_idx = 0;
     size_t blk_off = 0;
-    for (const auto& seg : segs) {
-        const uint8_t* src = static_cast<const uint8_t*>(seg.ptr);
-        size_t rem = seg.bytes;
+    auto write_d2d = [&](const uint8_t* src, size_t rem) {
         while (rem > 0) {
             const size_t chunk = std::min(rem, kBlockBytes - blk_off);
             uint8_t* dst = pool_base + (size_t)entry.blocks[blk_idx] * kBlockBytes + blk_off;
@@ -291,6 +309,24 @@ bool KvL2Cache::save_evicted(const SlotState& slot,
                 ++blk_idx;
             }
         }
+    };
+    for (const auto& seg : segs) {
+        write_d2d(static_cast<const uint8_t*>(seg.ptr), seg.bytes);
+    }
+    if (use_paged) {
+        int32_t* d_pt = static_cast<int32_t*>(stage_ptr);
+        uint8_t* stage_buf = static_cast<uint8_t*>(stage_ptr) + kPtReserve;
+        CUDA_CHECK(cudaMemcpyAsync(d_pt, ck.kv_pages.data(), (size_t)n_pages * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream));
+        for (int qi = 0; qi < kQsaLayers; ++qi) {
+            for (int p0 = 0; p0 < n_pages; p0 += chunk_pgs) {
+                const int cnt = std::min(chunk_pgs, n_pages - p0);
+                const size_t bytes = paged_kv->flat_chunk_bytes(pos, p0, cnt);
+                paged_kv->pack_layer_to_flat(qi, d_pt, pos, stage_buf, stage_avail, stream, p0, cnt);
+                write_d2d(stage_buf, bytes);
+            }
+        }
+        paged_kv->insert_radix_prefix(slot.cached_tokens.data(), pos, ck.kv_pages);
     }
 
     entries_.push_back(std::move(entry));
@@ -303,7 +339,10 @@ bool KvL2Cache::restore_match(const KvL2Match& match,
                               bool restore_df_ring,
                               cudaStream_t stream,
                               bool& out_df_restored,
-                              int& out_df_valid_from) {
+                              int& out_df_valid_from,
+                              PagedKvPool* paged_kv,
+                              void* stage_ptr,
+                              size_t stage_bytes) {
     out_df_restored = false;
     out_df_valid_from = 0;
     if (!enabled() || !match.found) return false;
@@ -333,15 +372,24 @@ bool KvL2Cache::restore_match(const KvL2Match& match,
     }
     dst_slot.gdn_pending = 0;
 
+    const bool use_paged = (paged_kv != nullptr && paged_kv->enabled());
+    if (use_paged && (!stage_ptr || stage_bytes < (16ULL << 20))) return false;
+    int rmatch = 0;
+    if (use_paged) {
+        rmatch = paged_kv->match_radix_prefix(e.tokens.data(), e.pos, &dst_slot.kv_pages,
+                                              &dst_slot.d_kv_page_table, stream);
+        if (!paged_kv->ensure_writable(dst_slot.kv_pages, dst_slot.d_kv_page_table, rmatch, e.pos, stream)) {
+            return false;
+        }
+    }
+
     std::vector<TensorSeg> segs;
     build_checkpoint_segments(dst_slot, nullptr, e.pos, cfg_.kv_dtype, e.has_df_ring, do_df, segs);
 
     const uint8_t* pool_base = pool_.as<uint8_t>();
     int blk_idx = 0;
     size_t blk_off = 0;
-    for (const auto& seg : segs) {
-        uint8_t* dst = static_cast<uint8_t*>(seg.ptr);
-        size_t rem = seg.bytes;
+    auto read_d2d = [&](uint8_t* dst, size_t rem) {
         while (rem > 0) {
             const size_t chunk = std::min(rem, kBlockBytes - blk_off);
             if (dst != nullptr) {
@@ -354,6 +402,30 @@ bool KvL2Cache::restore_match(const KvL2Match& match,
             if (blk_off == kBlockBytes) {
                 blk_off = 0;
                 ++blk_idx;
+            }
+        }
+    };
+    for (const auto& seg : segs) {
+        read_d2d(static_cast<uint8_t*>(seg.ptr), seg.bytes);
+    }
+    if (use_paged) {
+        const int n_pages = (e.pos + kQsaPageTokens - 1) >> kQsaPageShift;
+        constexpr size_t kPtReserve = 65536ULL;
+        const size_t stage_avail = stage_bytes - kPtReserve;
+        const int chunk_pgs = paged_kv->max_chunk_pages(stage_avail);
+        const int radix_pgs = rmatch >> kQsaPageShift;
+        uint8_t* stage_buf = static_cast<uint8_t*>(stage_ptr) + kPtReserve;
+        const int32_t* d_pt = dst_slot.d_kv_page_table.as<const int32_t>();
+        for (int qi = 0; qi < kQsaLayers; ++qi) {
+            for (int p0 = 0; p0 < n_pages; p0 += chunk_pgs) {
+                const int cnt = std::min(chunk_pgs, n_pages - p0);
+                const size_t bytes = paged_kv->flat_chunk_bytes(e.pos, p0, cnt);
+                if (p0 + cnt <= radix_pgs) {
+                    read_d2d(nullptr, bytes); // 0-copy already resident from Radix!
+                } else {
+                    read_d2d(stage_buf, bytes);
+                    paged_kv->unpack_layer_from_flat(qi, d_pt, e.pos, stage_buf, stage_avail, stream, p0, cnt);
+                }
             }
         }
     }
