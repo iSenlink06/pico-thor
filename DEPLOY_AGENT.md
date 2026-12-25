@@ -57,6 +57,12 @@ sudo sysctl -w vm.swappiness=10
    - Sustained speculative decoding runs high GPU compute/power; ensure chassis fans / `nvpmodel` cooling profile are adequate (`/sys/devices/virtual/thermal/thermal_zone*/temp`).
    - If any stock Thor BSP driver exhibits GPU hang with CUDA Graphs, set `MUSE_CUDA_GRAPH=0` (for `pico-muse`) or inspect `dmesg -T | grep -iE "oom|rt throttling|xid|nvgpu"`.
 
+> ⚠️ **中文对照（64 GB Thor 主机内存 / Swap / 防死机硬性护栏，任何手动或 AI 部署前必读）**
+> 1. **64 GB DRIVE/Jetson Thor 上 Linux 实际可见内存仅 `~58.67 GiB`（`MemTotal`）**，且常运行 `PREEMPT_RT`（`linux-rt`）实时内核，默认 `Swap: 0B`。除 GPU 大页（`~43.6 GiB`）外，`pico-muse`（`1×1M BF16`）还要占 **`~6.1–6.3 GiB`** 普通 4KB 主机内存（RSS），`pico-qwen4`（`6×–8×262K/524K`）高达 **`~6.5–9.4 GiB`**（`--kv-ram-cache-gb N` 额外吃 4KB 主机内存，不吃大页！）。无 Swap 时锁 `>= 24576`（`48.00+ GiB`）大页，全系统只剩 `< 10.7 GiB`，必然延迟 OOM / RT 内核卡死（"用一阵就挂"）。
+> 2. **先配 `12–16 GiB` Swap**：`free -h` 显示 `Swap: 0B` 或 `< 8 GiB` 时，先按上方命令创建 16 GiB swapfile 并持久化（`vm.swappiness=10`），再动大页。
+> 3. **大页安全上限 `23552`（`46.00 GiB`）**：未确认 Swap `>= 12 GiB` 前禁止超过此值。`23552` 同时装得下 `Muse 1×1M BF16`（实占 `43.67 GiB`，余 `~2.33 GiB`）与 `Qwen4 8×524K`（实占 `43.56 GiB`，余 `~2.44 GiB`），还给系统留 `~12.67 GiB` 4KB 内存。宿主 Swap `< 8 GiB` 时 `ensure_hugepages.sh` 会自动截断大页；若板上跑桌面 GUI / Docker，请改用 `4×262K`（`21760`）或 `262K` Muse（`18432`）低档。
+> 4. **散热与稳定性排查**：持续投机解码 GPU 计算/功耗很高，确认风扇与 `nvpmodel` 散热档充足（`/sys/devices/virtual/thermal/thermal_zone*/temp`）；若某版 Thor BSP 驱动遇 CUDA Graph 卡死，`pico-muse` 设 `MUSE_CUDA_GRAPH=0`，并检查 `dmesg -T | grep -iE "oom|rt throttling|xid|nvgpu"`。
+
 ---
 
 ## 1. Preflight Environment Check & Embedded-OS Auto-Cleaner Guard (Mandatory First Step!)
