@@ -1,31 +1,33 @@
 # Release Notes — `pico-thor v0.12.0-opt` (Blackwell `sm_110a`)
 
-## Highlights (`pico-qwen4` & `pico-muse`)
+## Highlights & Measured Improvements (`pico-qwen4` & `pico-muse`)
 
-1. **Unified 64-Token `PagedKvPool` + 128-Token Radix Prefix Tree + Morris 8-bit LFU (`pico-qwen4`)**:
-   - Scales `Qwen4-35B-A3B-NVFP4` on 64 GB DRIVE/Jetson Thor from `2×524K` to **`8×524K FP8 KV`** (`PagedKvPool 14.80 GiB / 1416K physical KV tokens` + `2.00 GiB` L2 Compact RAM prefix cache) with `GPU free = 2.62 / 46.00 GiB`.
-   - Tested on Thor `sm_110a` at `C=8` full-slot concurrency: **`275–278 tok/s`** aggregate throughput (0 failures).
-2. **`EqSpec` + `GlobalSpecMem` Cross-Request 4-Gram Cache**:
-   - Dynamically shrinks draft tree width under multi-slot batching (`C=4` heterogeneous concurrency `+2.9%` on Thor).
-3. **Zero-Writeback Argmax LM Head + `M=1` `L2::cs` Hint + Ping-Pong HTTP Overlap**:
-   - `PICO_CERT_LMHEAD` defaults to `0` (opt-in via env) after silicon validation on Qwen4-35B; saves `276 MiB` VRAM while preserving bit-exact parity.
-4. **New Endpoints, Version Reporting & Compile-Time Zero-Spill Gate**:
-   - Added `POST /v1/nll` (exact FP32 token NLL & PPL evaluation).
-   - Updated runtime version reporting (`"0.12.0-opt"`) across both `pico-qwen4` (`/api/extra/version`) and `pico-muse` (`/health`).
-   - `build_thor.sh` enforces `cuobjdump --dump-resource-usage` `[0-spill]` across all `pico-qwen4` and `pico-muse` kernels.
-   - `pico-muse` restricts `L2::evict_first` to large Target projections (`>=32M`), keeping `DFlash-2` L2-hot.
+| Engine / Feature | Implementation | Thor `sm_110a` Measured Result |
+| :--- | :--- | :--- |
+| **`pico-qwen4` `8×524K FP8 KV`** | Unified `64-Token PagedKvPool` + `128-Token Radix` + Morris 8-bit LFU + `2.00 GiB` L2 RAM cache | `14.80 GiB / 1416K` physical KV tok, `GPU free = 2.62 / 46.00 GiB`, **`C=8` `275–278 tok/s`** (`0` failures) |
+| **`EqSpec` + `GlobalSpecMem`** | Adaptive multi-slot draft block width + lock-free 4-gram cross-request suffix cache | `C=4` heterogeneous concurrency **`+2.9%`** (`247.26 → 254.52 tok/s`) |
+| **Argmax LM Head & `L2::cs` Hint** | `PICO_CERT_LMHEAD=0` default (opt-in) + Ping-Pong HTTP overlap | Saves `276 MiB` VRAM with bit-exact parity |
+| **`pico-muse` `L2::evict_first` Scoping** | Restricts `L2::evict_first` to large Target projections (`>=32M`), keeps `DFlash-2` L2-hot | Preserves speculative draft speed under `1M BF16` load |
+| **New Endpoints & Spill Gate** | `POST /v1/nll` (FP32 NLL/PPL), `"0.12.0-opt"` version string, `build_thor.sh` `cuobjdump` `[0-spill]` | Both `pico-qwen4` & `pico-muse` pass `[0-spill]` |
 
 ## Recommended `8×524K` Production Parameters (`pico-qwen4`)
 
-```bash
-PICO_MAX_SLOTS=8
-PICO_MAX_CONTEXT=524288
-PICO_KV_RAM_CACHE_GB=2
-PICO_EQSPEC=1
-PICO_DENSE_DTYPE=fp8
-PICO_KV_DTYPE=fp8
-PICO_HUGEPAGES=23552
-PICO_HC4_L2_PIN=0
-```
+| Environment Variable | Value | Purpose |
+| :--- | :---: | :--- |
+| `PICO_MAX_SLOTS` | `8` | 8 concurrent request slots |
+| `PICO_MAX_CONTEXT` | `524288` | 512K context per slot (`FP8 KV`) |
+| `PICO_KV_RAM_CACHE_GB` | `2` | 2 GiB L2 compact host RAM prefix cache |
+| `PICO_EQSPEC` | `1` | Enable dynamic speculative tree sizing |
+| `PICO_DENSE_DTYPE` | `fp8` | FP8 dense weights |
+| `PICO_KV_DTYPE` | `fp8` | FP8 Full-KV cache |
+| `PICO_HUGEPAGES` | `23552` | `46.00 GiB` safe HugePages cap on 64 GB Thor |
+| `PICO_HC4_L2_PIN` | `0` | Leave L2 pinning disabled for balanced throughput |
 
-> **Host RAM & Swap Note (64 GB Thor)**: Linux sees `~58.67 GiB` total RAM; `pico-qwen4` (`8x524K` + `2G` L2) uses `~8.4–9.4 GiB` 4KB host RSS and `pico-muse` (`1M BF16`) uses `~6.1–6.3 GiB` 4KB host RSS. Ensure **`>= 12–16 GiB` Swap** is enabled and do not exceed `PICO_HUGEPAGES=23552` (`46.00 GiB`) on headless/RT-kernel nodes without Swap.
+## 64 GB Thor Host RAM & Swap Guardrails
+
+| Item | Safe Threshold | Notes |
+| :--- | :---: | :--- |
+| **OS Total RAM (`MemTotal`)** | `~58.67 GiB` | Unified memory shared between Linux 4KB pages and 2MB GPU HugePages |
+| **`pico-qwen4` (`8×524K + 2G L2`) 4KB RSS** | `~8.4–9.4 GiB` | Requires Swap or conservative `PICO_HUGEPAGES` |
+| **`pico-muse` (`1M BF16`) 4KB RSS** | `~6.1–6.3 GiB` | Requires Swap when `PICO_HUGEPAGES` approaches `23552` |
+| **Required Swap (`/swapfile`)** | **`>= 12–16 GiB`** | Mandatory before production serving; do not exceed `PICO_HUGEPAGES=23552` (`46.00 GiB`) |
