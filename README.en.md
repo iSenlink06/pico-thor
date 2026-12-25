@@ -32,13 +32,13 @@ Paste either prompt below into **Claude Code / Codex / OpenClaw / Cursor / OpenC
 ### Option A: Tell Your Agent to Deploy `Muse-Glimmer-1.5-30B` (`1M` BF16 KV + Zero-LoRA Uncensored Abliteration)
 
 ```text
-Follow Track B (Muse-Glimmer-1.5-30B) in https://raw.githubusercontent.com/tu95/pico-thor/main/DEPLOY_AGENT.md strictly to deploy and verify pico-muse on this NVIDIA DRIVE Thor: mask any embedded storage-quota auto-cleaner service first, install the zero-compile Release v0.11.0 user-space CUDA 13.5.1 runtime and prebuilt pico-muse binary, download meta-models/Muse-Glimmer-1.5-30B-NVFP4, meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant, and the single 6.7 MB OpenUncensored abliteration_edit.safetensors file (direct or hf-mirror.com, no proxy), configure 24870 HugePages for the 1×1M (1048576) 100% BF16 KV tier, install and start muse.service, verify /health, OpenAI tool calls, Anthropic /v1/messages, and throughput, and report the client connection configs.
+Follow Track B (Muse-Glimmer-1.5-30B) in https://raw.githubusercontent.com/tu95/pico-thor/main/DEPLOY_AGENT.md strictly to deploy and verify pico-muse on this NVIDIA DRIVE Thor: mask any embedded storage-quota auto-cleaner service first, install the zero-compile Release v0.11.0 user-space CUDA 13.5.1 runtime and prebuilt pico-muse binary, download meta-models/Muse-Glimmer-1.5-30B-NVFP4, meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant, and the single 6.7 MB OpenUncensored abliteration_edit.safetensors file (direct or hf-mirror.com, no proxy), first verify >=12-16 GiB Swap (create a 16 GB swapfile if Swap < 8 GiB), configure the safe 23552 HugePages ceiling (46.00 GiB) for the 1×1M (1048576) 100% BF16 KV tier, install and start muse.service, verify /health, OpenAI tool calls, Anthropic /v1/messages, and throughput, and report the client connection configs.
 ```
 
 ### Option B: Tell Your Agent to Deploy `Qwen4-35B-A3B` (`4×`–`8×262K` + Native Vision + Web Console)
 
 ```text
-Follow Track A (Qwen4-35B-A3B) in https://raw.githubusercontent.com/tu95/pico-thor/main/DEPLOY_AGENT.md strictly to deploy and verify pico-qwen4 on this NVIDIA DRIVE Thor: mask any embedded storage-quota auto-cleaner service first, install the zero-compile Release v0.11.0 user-space CUDA 13.5.1 runtime and prebuilt pico-qwen4 binary, download RadixArk/Qwen4-35B-A3B-NVFP4 and dari-ai/Qwen4-35B-A3B-DFlash2-Agent (plus OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA if I ask for uncensored mode), configure the 4×262K sweet-spot tier by default (or 6×262K / 8×262K if specified), install and start qwen4.service, verify http://<host>:8000/ Web UI, /v1/messages, and speeds, and report the endpoints.
+Follow Track A (Qwen4-35B-A3B) in https://raw.githubusercontent.com/tu95/pico-thor/main/DEPLOY_AGENT.md strictly to deploy and verify pico-qwen4 on this NVIDIA DRIVE Thor: mask any embedded storage-quota auto-cleaner service first, install the zero-compile Release v0.11.0 user-space CUDA 13.5.1 runtime and prebuilt pico-qwen4 binary, download RadixArk/Qwen4-35B-A3B-NVFP4 and dari-ai/Qwen4-35B-A3B-DFlash2-Agent (plus OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA if I ask for uncensored mode), first verify >=12-16 GiB Swap (mandatory before 6×/8× tiers or --kv-ram-cache-gb), configure the 4×262K sweet-spot tier by default (21760 HugePages; cap 6×/8× at 23552 HugePages), install and start qwen4.service, verify http://<host>:8000/ Web UI, /v1/messages, and speeds, and report the endpoints.
 ```
 
 ---
@@ -57,6 +57,13 @@ Follow Track A (Qwen4-35B-A3B) in https://raw.githubusercontent.com/tu95/pico-th
 | **Qwen4** | **Rank-2 Uncensored LoRA** | **Optional** (uncensored mode) | `138 MB` disk / **`416 KiB` VRAM** | [`OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA`](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA) | `https://hf-mirror.com/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA` | `--lora` / `PICO_LORA_DIR` |
 
 ---
+
+
+> ⚠️ **MANDATORY 64 GB Thor Host Memory, Swap & Anti-Freeze Guardrails (Read Before Any Manual or AI Deployment)**
+> 1. **Linux only sees `~58.67 GiB` (`MemTotal`)** on 64 GB DRIVE/Jetson Thor (often running `PREEMPT_RT` `linux-rt`). Alongside GPU HugePages (`~43.6 GiB`), `pico-muse` uses **`~6.1–6.3 GiB`** of normal 4KB host RSS and `pico-qwen4` (`6×–8×` + `--kv-ram-cache-gb`) uses **`~8.4–9.4 GiB`** of 4KB host RSS!
+> 2. **Configure `12–16 GiB` Swap First**: Running `>= 46–48 GiB` HugePages with `Swap: 0B` starves the `PREEMPT_RT` kernel under weight page-cache & runtime pressure and can hard-freeze the board after running for a while. Create a 16 GiB swapfile first (see [`DEPLOY_AGENT.md`](DEPLOY_AGENT.md) Section `0.5`).
+> 3. **Use Safe HugePages Ceiling `23552` (`46.00 GiB`)**: `Muse 1M BF16` uses `43.67 GiB` GPU memory (leaving `~2.33 GiB` headroom under `23552`, giving the OS `+2.57 GiB` more 4KB RAM vs the old `24870` setting). `ensure_hugepages.sh` now auto-clamps HugePages if host Swap `< 8 GiB`.
+> 4. **Thermal & BSP Check**: Ensure adequate fan cooling during sustained decoding; if a specific BSP driver hits a CUDA Graph hang, test `MUSE_CUDA_GRAPH=0` and inspect `dmesg -T | grep -iE "oom|rt throttling|xid|nvgpu"`.
 
 ## Manual 3-Step Setup (Both Models)
 
@@ -87,11 +94,11 @@ curl --noproxy '*' -fSL \
   "${HF_ENDPOINT:-https://huggingface.co}/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/resolve/main/abliteration_edit.safetensors" \
   -o models/muse-glimmer-1.5/abliteration_edit.safetensors
 
-# 2. Configure 1M-context HugePages (24870 pages = 48.57 GiB) & install/start muse.service (auto-stops qwen4.service if active)
+# 2. Configure 1M-context HugePages (23552 pages = 48.57 GiB) & install/start muse.service (auto-stops qwen4.service if active)
 PICO_MUSE_ROOT="$PWD/models/muse-glimmer-1.5" \
-PICO_EFFORT=low PICO_MAX_CONTEXT=1048576 PICO_HUGEPAGES=24870 \
+PICO_EFFORT=low PICO_MAX_CONTEXT=1048576 PICO_HUGEPAGES=23552 \
 ./install_service.sh --muse
-# (Or run in foreground: sudo PICO_HUGEPAGES=24870 ./ensure_hugepages.sh && ./serve-muse.sh)
+# (Or run in foreground: sudo PICO_HUGEPAGES=23552 ./ensure_hugepages.sh && ./serve-muse.sh)
 ```
 
 ### Step 2 (Track B): Launch `Qwen4-35B-A3B` (`4×`–`8×262K` + Native Vision + Web Console)
@@ -268,9 +275,9 @@ When running `pico-qwen4`, open `http://<thor-ip>:8000/` directly in your browse
 | --- | --- | ---: | ---: | ---: | ---: | --- |
 | **Qwen4 Single User** | `1 × 262K` | `16384` | `32.00 GiB` | `~27.5 GiB` | `~4.5 GiB` | `2 Tip + 4 Anchor` |
 | **Qwen4 Sweet Spot (Default)** | **`4 × 262K`** | **`21760`** | **`42.50 GiB`** | `~36.9 GiB` | **`~5.6 GiB`** | Best balance of solo speed & host RAM |
-| **Qwen4 Multi-Agent** | **`6 × 262K`** | **`24576`** | **`48.00 GiB`** | **`42.56 GiB`** | **`5.44 GiB`** | Optional `--kv-ram-cache-gb 3.0` L2 RAM cache |
-| **Qwen4 Max Concurrency** | `8 × 262K` | `24576` | `48.00 GiB` | `47.41 GiB` | `0.59 GiB` | `2.1M` total KV pool |
-| **Muse Full `1M` (Default)** | **`1 × 1M (1,048,576)`** | **`24870`** | **`48.57 GiB`** | **`41.10 GiB`** | **`7.48 GiB`** | **100% BF16 KV (`13.19G`)** + `8.79G` BF16 prefill cache |
+| **Qwen4 Multi-Agent** | **`6 × 262K`** | **`23552`** | **`46.00 GiB`** | **`42.56 GiB`** | **`~3.44 GiB`** | **Requires `>=12G Swap`**; optional `--kv-ram-cache-gb 2.0` |
+| **Qwen4 Max Concurrency (`8×524K`)** | `8 × 524K` | `23552` | `46.00 GiB` | `~43.56 GiB` | `~2.44 GiB` | **Requires `>=12G Swap`**; `FP8 KV` + 2G L2 |
+| **Muse Full `1M` (Default)** | **`1 × 1M (1,048,576)`** | **`23552`** | **`46.00 GiB`** | **`43.67 GiB`** | **`~2.33 GiB`** | **Requires `>=12G Swap`**; incl. 50L ViT + `13.19G` BF16 KV |
 | **Muse Compact** | `1 × 262K` | `18432` | `36.00 GiB` | `31.30 GiB` | `4.70 GiB` | 100% BF16 KV (`3.39G`) + `8.79G` BF16 prefill cache |
 
 </details>

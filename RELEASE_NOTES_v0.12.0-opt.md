@@ -27,3 +27,5 @@ PICO_KV_DTYPE=fp8
 PICO_HUGEPAGES=23552
 PICO_HC4_L2_PIN=0
 ```
+
+> **Host RAM & Swap Note (64 GB Thor)**: Linux sees `~58.67 GiB` total RAM; `pico-qwen4` (`8x524K` + `2G` L2) uses `~8.4–9.4 GiB` 4KB host RSS and `pico-muse` (`1M BF16`) uses `~6.1–6.3 GiB` 4KB host RSS. Ensure **`>= 12–16 GiB` Swap** is enabled and do not exceed `PICO_HUGEPAGES=23552` (`46.00 GiB`) on headless/RT-kernel nodes without Swap.

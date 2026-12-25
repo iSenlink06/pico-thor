@@ -32,13 +32,13 @@
 ### 方案 A：让你的 Agent 全自动部署 `Muse-Glimmer-1.5-30B`（`1M` 全 BF16 上下文 + 免 LoRA 消融）
 
 ```text
-请阅读并严格按照 https://raw.githubusercontent.com/tu95/pico-thor/main/DEPLOY_AGENT.md 中的「Track B — Muse-Glimmer-1.5-30B」步骤，在这台 NVIDIA DRIVE Thor 上全自动部署并验收 pico-muse：先屏蔽原厂自动清理分区的守护服务，拉取 Release v0.11.0 免编译用户态 CUDA 13.5.1 运行时与预编译 pico-muse 二进制，直连或经 hf-mirror.com（禁用代理）下载 meta-models/Muse-Glimmer-1.5-30B-NVFP4 主模型、meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant DFlash-2 草稿模型以及 OpenUncensored 的单文件 abliteration_edit.safetensors（6.7MB 免 LoRA 52L 正交消融权重），按 1×1M（1048576）全 BF16 KV 档配置 HugePages（24870 页）并安装启动 muse.service，最后实测验证 /health、OpenAI 工具调用、Anthropic /v1/messages 与推理速度并向我汇报接入配置。
+请阅读并严格按照 https://raw.githubusercontent.com/tu95/pico-thor/main/DEPLOY_AGENT.md 中的「Track B — Muse-Glimmer-1.5-30B」步骤，在这台 NVIDIA DRIVE Thor 上全自动部署并验收 pico-muse：先屏蔽原厂自动清理分区的守护服务，拉取 Release v0.11.0 免编译用户态 CUDA 13.5.1 运行时与预编译 pico-muse 二进制，直连或经 hf-mirror.com（禁用代理）下载 meta-models/Muse-Glimmer-1.5-30B-NVFP4 主模型、meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant DFlash-2 草稿模型以及 OpenUncensored 的单文件 abliteration_edit.safetensors（6.7MB 免 LoRA 52L 正交消融权重），先检查并确保挂载 >=12~16 GiB Swap（若 Swap < 8 GiB 先在高速盘创建 16G swapfile）、按 1×1M（1048576）全 BF16 KV 档配置安全 HugePages 上限（23552 页 = 46.00 GiB）并安装启动 muse.service，最后实测验证 /health、OpenAI 工具调用、Anthropic /v1/messages 与推理速度并向我汇报接入配置。
 ```
 
 ### 方案 B：让你的 Agent 全自动部署 `Qwen4-35B-A3B`（多并发 `262K` + 原生视觉 + Web 控制台）
 
 ```text
-请阅读并严格按照 https://raw.githubusercontent.com/tu95/pico-thor/main/DEPLOY_AGENT.md 中的「Track A — Qwen4-35B-A3B」步骤，在这台 NVIDIA DRIVE Thor 上全自动部署并验收 pico-qwen4：先屏蔽原厂自动清理分区的守护服务，拉取 Release v0.11.0 免编译用户态 CUDA 13.5.1 运行时与预编译 pico-qwen4 二进制，直连或经 hf-mirror.com（禁用代理）下载 RadixArk/Qwen4-35B-A3B-NVFP4 主模型、dari-ai/Qwen4-35B-A3B-DFlash2-Agent 草稿模型（如我需要无审查消融版则一并拉取 OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA），默认按 4×262K 甜点档（或我指定的 6×262K / 8×262K）配置 HugePages 并安装启动 qwen4.service，验证 http://<本机IP>:8000/ 面板、/v1/messages 与实测速度后向我汇报。
+请阅读并严格按照 https://raw.githubusercontent.com/tu95/pico-thor/main/DEPLOY_AGENT.md 中的「Track A — Qwen4-35B-A3B」步骤，在这台 NVIDIA DRIVE Thor 上全自动部署并验收 pico-qwen4：先屏蔽原厂自动清理分区的守护服务，拉取 Release v0.11.0 免编译用户态 CUDA 13.5.1 运行时与预编译 pico-qwen4 二进制，直连或经 hf-mirror.com（禁用代理）下载 RadixArk/Qwen4-35B-A3B-NVFP4 主模型、dari-ai/Qwen4-35B-A3B-DFlash2-Agent 草稿模型（如我需要无审查消融版则一并拉取 OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA），先检查并确保挂载 >=12~16 GiB Swap（若跑 6×/8× 或启用 --kv-ram-cache-gb 且 Swap < 8 GiB 必须先建 16G swapfile）、默认按 4×262K 甜点档（21760 页；6×/8× 上限 23552 页）配置 HugePages 并安装启动 qwen4.service，验证 http://<本机IP>:8000/ 面板、/v1/messages 与实测速度后向我汇报。
 ```
 
 ---
@@ -57,6 +57,13 @@
 | **Qwen4** | **Rank-2 正交消融 LoRA** | **可选**（无审查版开启） | `138 MB` 磁盘 / **`416 KiB` 显存** | [`OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA`](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA) | `https://hf-mirror.com/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA` | `--lora` / `PICO_LORA_DIR` |
 
 ---
+
+
+> ⚠️ **64 GB Thor 主机内存 / Swap / 防死机硬性护栏（任何手动或 AI 部署前必读）**
+> 1. **64 GB DRIVE/Jetson Thor 上 Linux 实际可见内存仅 `~58.67 GiB`（`MemTotal`）**，且常运行 `PREEMPT_RT`（`linux-rt`）实时内核。除 GPU 大页（`~43.6 GiB`）外，`pico-muse` 还要占 **`~6.1–6.3 GiB`** 普通 4KB 主机内存（RSS），`pico-qwen4`（`6×–8×` + `--kv-ram-cache-gb`）高达 **`~8.4–9.4 GiB`**！
+> 2. **先配 `12–16 GiB` Swap**：在 `Swap: 0B` 的机器上锁 `>= 46–48 GiB` 大页，权重页缓存与运行时压力会饿死 `PREEMPT_RT` 内核，跑一阵就硬死机。请先创建 16 GiB swapfile（见 [`DEPLOY_AGENT.md`](DEPLOY_AGENT.md) `0.5` 节）。
+> 3. **大页安全上限 `23552`（`46.00 GiB`）**：`Muse 1M BF16` 实占 `43.67 GiB` 显存（`23552` 下仍余 `~2.33 GiB`，相比旧 `24870` 设置还给系统多留 `+2.57 GiB` 4KB 内存）。宿主 Swap `< 8 GiB` 时 `ensure_hugepages.sh` 会自动截断大页。
+> 4. **散热与 BSP 检查**：持续解码时 GPU 计算/功耗很高，确保风扇散热充足；若某版 Thor BSP 驱动遇 CUDA Graph 卡死，试 `MUSE_CUDA_GRAPH=0` 并检查 `dmesg -T | grep -iE "oom|rt throttling|xid|nvgpu"`。
 
 ## 手动 3 步极速部署（两套模型完整命令）
 
@@ -88,11 +95,11 @@ curl --noproxy '*' -fSL \
   "${HF_ENDPOINT:-https://huggingface.co}/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/resolve/main/abliteration_edit.safetensors" \
   -o models/muse-glimmer-1.5/abliteration_edit.safetensors
 
-# 2. 一键配置 1M 上下文 HugePages（24870 页 = 48.57 GiB）并安装启动 muse.service（自动探测草稿与消融文件，并与 qwen4.service 自动互斥切换）
+# 2. 一键配置 1M 上下文 HugePages（23552 页 = 46.00 GiB（请先确认已配 >=12G Swap））并安装启动 muse.service（自动探测草稿与消融文件，并与 qwen4.service 自动互斥切换）
 PICO_MUSE_ROOT="$PWD/models/muse-glimmer-1.5" \
-PICO_EFFORT=low PICO_MAX_CONTEXT=1048576 PICO_HUGEPAGES=24870 \
+PICO_EFFORT=low PICO_MAX_CONTEXT=1048576 PICO_HUGEPAGES=23552 \
 ./install_service.sh --muse
-# （或前台手动启动：sudo PICO_HUGEPAGES=24870 ./ensure_hugepages.sh && ./serve-muse.sh）
+# （或前台手动启动：sudo PICO_HUGEPAGES=23552 ./ensure_hugepages.sh && ./serve-muse.sh）
 ```
 
 ### 第二步（跑法 B）：启动 `Qwen4-35B-A3B`（`4×`～`8×262K` 多并发 + 原生视觉 + Web 控制台）
@@ -270,9 +277,9 @@ wire_api = "chat"
 | --- | --- | ---: | ---: | ---: | ---: | --- |
 | **Qwen4 轻量单路** | `1 × 262K` | `16384` | `32.00 GiB` | `~27.5 GiB` | `~4.5 GiB` | `2 Tip + 4 Anchor` |
 | **Qwen4 推荐甜点（默认）** | **`4 × 262K`** | **`21760`** | **`42.50 GiB`** | `~36.9 GiB` | **`~5.6 GiB`** | 兼顾高单流速度与充裕主机内存 |
-| **Qwen4 多 Agent 推荐** | **`6 × 262K`** | **`24576`** | **`48.00 GiB`** | **`42.56 GiB`** | **`5.44 GiB`** | 可选 `--kv-ram-cache-gb 3.0` 零写盘 L2 缓存 |
-| **Qwen4 满载极限** | `8 × 262K` | `24576` | `48.00 GiB` | `47.41 GiB` | `0.59 GiB` | 总池 `2.1M` tokens |
-| **Muse 满血百万上下文（默认）** | **`1 × 1M (1,048,576)`** | **`24870`** | **`48.57 GiB`** | **`41.10 GiB`** | **`7.48 GiB`** | **100% BF16 KV (`13.19G`)** + `8.79G` BF16 预填充缓存 |
+| **Qwen4 多 Agent 推荐** | **`6 × 262K`** | **`23552`** | **`46.00 GiB`** | **`42.56 GiB`** | **`~3.44 GiB`** | **需配 `>=12G Swap`**；可选 `--kv-ram-cache-gb 2.0` |
+| **Qwen4 满载极限 (`8×524K`)** | `8 × 524K` | `23552` | `46.00 GiB` | `~43.56 GiB` | `~2.44 GiB` | **需配 `>=12G Swap`**；`FP8 KV` + 2G L2 |
+| **Muse 满血百万上下文（默认）** | **`1 × 1M (1,048,576)`** | **`23552`** | **`46.00 GiB`** | **`43.67 GiB`** | **`~2.33 GiB`** | **需配 `>=12G Swap`**；含 50L ViT + `13.19G` BF16 KV |
 | **Muse 轻量档** | `1 × 262K` | `18432` | `36.00 GiB` | `31.30 GiB` | `4.70 GiB` | 100% BF16 KV (`3.39G`) + `8.79G` BF16 预填充缓存 |
 
 </details>

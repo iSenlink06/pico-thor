@@ -24,7 +24,7 @@ Usage: $(basename "$0") [--engine qwen4|muse] [--qwen4] [--muse]
 Environment overrides (shared):
   PICO_ENGINE          qwen4 (default) or muse
   PICO_HOST / PICO_PORT  Bind host/port (default: 0.0.0.0 / 8000)
-  PICO_HUGEPAGES       2 MiB HugePages count (default: 21760 for Qwen4 4x262K; 24870 for Muse 1x1M BF16 KV)
+  PICO_HUGEPAGES       2 MiB HugePages count (default: 21760 for Qwen4 4x262K; 23552 for Muse 1x1M BF16 KV)
 
 Qwen4-35B-A3B overrides (qwen4.service):
   PICO_MODEL_DIR, PICO_DFLASH2_DIR, PICO_LORA_DIR, PICO_MAX_SLOTS (default 4),
@@ -89,7 +89,13 @@ else
     EFFORT="${PICO_EFFORT:-low}"
     MAX_CONTEXT="${PICO_MAX_CONTEXT:-1048576}"
     ALIAS="${PICO_ALIAS:-muse-glimmer-1.5-30b}"
-    HUGEPAGES="${PICO_HUGEPAGES:-24870}"
+    HUGEPAGES="${PICO_HUGEPAGES:-23552}"
+fi
+
+SWAP_TOTAL_KIB=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+if [[ "${SWAP_TOTAL_KIB:-0}" -lt 8388608 && "${HUGEPAGES}" -gt 21760 ]]; then
+    echo "[install_service] WARNING: SwapTotal=$((SWAP_TOTAL_KIB / 1024)) MiB (< 8 GiB) with PICO_HUGEPAGES=${HUGEPAGES}." >&2
+    echo "[install_service] WARNING: Recommend creating a 16 GiB swapfile (see DEPLOY_AGENT.md Sec 0.5) to prevent 64GB Thor host OOM/freeze." >&2
 fi
 
 if [[ ! -x "$BIN_PATH" ]]; then

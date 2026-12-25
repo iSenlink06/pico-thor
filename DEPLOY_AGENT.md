@@ -27,6 +27,38 @@ Every URL below is live-verified (`HTTP 200`). **CRITICAL**: Always unset proxy 
 
 ---
 
+## 0.5 MANDATORY Pre-Flight Host Safety Checks (Prevent 64 GB Thor OOM / Freeze!)
+
+> **CRITICAL FOR AI AGENTS & USERS**: A 64 GB NVIDIA DRIVE Thor / Jetson Thor only exposes **`~58.67 GiB` (`MemTotal`)** to Linux, and often runs the **`PREEMPT_RT` (`linux-rt`)** kernel **with `0 B` Swap by default**.
+> Meanwhile:
+> - **`pico-muse` (`1×1M BF16`)** uses **`43.67 GiB`** CUDA/HugePage memory **plus `~6.1–6.3 GiB`** normal 4KB host RSS (202K vocab + safetensors staging + threads).
+> - **`pico-qwen4` (`6×–8×262K/524K`)** uses **`42.5–43.6 GiB`** CUDA/HugePage memory **plus `~6.5–9.4 GiB`** normal 4KB host RSS (and `--kv-ram-cache-gb N` consumes **additional 4KB host RAM**, NOT HugePages!).
+> - Locking `>= 24576` HugePages (`48.00+ GiB`) **without Swap** leaves `< 10.7 GiB` for the entire OS, page cache, and process RSS — causing delayed OOM/kswapd/RT-kernel lockups ("runs for a while then freezes").
+
+**Execute these 3 host checks BEFORE configuring HugePages or starting any service:**
+
+1. **Ensure `>= 12–16 GiB` Swap is active** (if `free -h` shows `Swap: 0B` or `< 8 GiB`, create a 16 GiB swapfile on your data partition first):
+```bash
+free -h && swapon --show
+# If Swap < 8 GiB and disk has >= 25 GiB free (adjust /var/swapfile to your fast NVMe/data mount):
+sudo mkdir -p /var/swap
+sudo fallocate -l 16G /var/swap/swapfile
+sudo chmod 600 /var/swap/swapfile
+sudo mkswap /var/swap/swapfile
+sudo swapon /var/swap/swapfile
+echo '/var/swap/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+sudo sysctl -w vm.swappiness=10
+```
+2. **Never exceed `PICO_HUGEPAGES=23552` (`46.00 GiB`)** unless Swap `>= 12 GiB` is verified:
+   - `23552` (`46.00 GiB`) safely fits **BOTH** `Muse 1×1M BF16` (`43.67 GiB` used, `~2.33 GiB` free) and `Qwen4 8×524K` (`43.56 GiB` used, `~2.44 GiB` free) while reserving `~12.67 GiB` 4KB host RAM.
+   - `ensure_hugepages.sh` now automatically clamps `PICO_HUGEPAGES` if host Swap `< 8 GiB`.
+   - If you run a desktop GUI or Docker containers on Thor, close unused services or use the `4×262K` (`21760`) / `262K` Muse (`18432`) tier instead of pushing `>= 46 GiB` HugePages.
+3. **Verify Cooling / Power / Stability Diagnostics**:
+   - Sustained speculative decoding runs high GPU compute/power; ensure chassis fans / `nvpmodel` cooling profile are adequate (`/sys/devices/virtual/thermal/thermal_zone*/temp`).
+   - If any stock Thor BSP driver exhibits GPU hang with CUDA Graphs, set `MUSE_CUDA_GRAPH=0` (for `pico-muse`) or inspect `dmesg -T | grep -iE "oom|rt throttling|xid|nvgpu"`.
+
+---
+
 ## 1. Preflight Environment Check & Embedded-OS Auto-Cleaner Guard (Mandatory First Step!)
 
 Run and verify on the Thor unit:
@@ -136,8 +168,8 @@ PY
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Single User | `1` | `262144` | `16384` | `32.00 GiB` | `2048` | `~4.5 GiB` |
 | **Sweet Spot (Default)** | **`4`** | **`262144`** | **`21760`** | **`42.50 GiB`** | **`2048`** | **`~5.6 GiB`** |
-| Multi-Agent (`+L2 3G` opt.) | `6` | `262144` | `24576` | `48.00 GiB` | `1024` | `~5.4 GiB` (`2.44G` w/ `L2=3G`) |
-| Max Concurrency | `8` | `262144` | `24576` | `48.00 GiB` | `1024` | `0.59 GiB` |
+| Multi-Agent (`+L2 2G` opt., needs >=12G Swap) | `6` | `262144` | `23552` | `46.00 GiB` | `1024` | `~3.4 GiB` (`1.4G` w/ `L2=2G`) |
+| Max Concurrency (`8×524K`, needs >=12G Swap) | `8` | `262144`/`524288` | `23552` | `46.00 GiB` | `1024` | `~2.4 GiB` (`FP8 KV`) |
 
 ```bash
 # 1) Verify 79 lossless sm_110a kernels
@@ -162,7 +194,7 @@ PICO_PORT=8000 \
 
 | Tier | `PICO_MAX_CONTEXT` | `PICO_HUGEPAGES` (`2 MiB`/page) | GPU Carveout | 100% BF16 KV Pool | BF16 Prefill Cache | Total GPU Used | GPU Free |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Full `1M` Context (Default)** | **`1048576`** | **`24870`** | **`48.57 GiB`** | `13.19 GiB` | `8.79 GiB` | **`41.10 GiB`** | **`~7.48 GiB`** |
+| **Full `1M` Context (Default, w/ 50L ViT)** | **`1048576`** | **`23552`** | **`46.00 GiB`** | `13.19 GiB` | `8.79 GiB` | **`43.67 GiB`** | **`~2.33 GiB`** *(4.35G at 24576 w/ Swap)* |
 | Compact `262K` Context | `262144` | `18432` | `36.00 GiB` | `3.39 GiB` | `8.79 GiB` | `31.30 GiB` | `~4.70 GiB` |
 
 Complete `serve-muse.sh` / `install_service.sh --muse` configuration parameters:
@@ -179,7 +211,7 @@ Complete `serve-muse.sh` / `install_service.sh --muse` configuration parameters:
 PICO_MUSE_ROOT="$PWD/models/muse-glimmer-1.5" \
 PICO_EFFORT=low \
 PICO_MAX_CONTEXT=1048576 \
-PICO_HUGEPAGES=24870 \
+PICO_HUGEPAGES=23552 \
 PICO_PORT=8000 \
 ./install_service.sh --muse
 ```
