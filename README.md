@@ -460,8 +460,14 @@ pico-thor/
 
 ---
 
+
 ## 致谢与协议
 
+本项目结合了多位网友与开源项目的方案，在此致谢（排名不分先后）：
+
+- [`tu95/pico-thor`](https://github.com/tu95/pico-thor) — 纯 CUDA C++20/PTX 零框架双模型推理引擎（Qwen4-35B-A3B + Muse-Glimmer-1.5），本仓 fork 基线（MIT）。
 - 特别致谢 [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4) 的纯 CUDA 零框架设计理念；感谢 [`RadixArk`](https://huggingface.co/RadixArk)、[`dari-ai`](https://huggingface.co/dari-ai)、[`meta-models`](https://huggingface.co/meta-models) 与 [`OpenUncensored`](https://huggingface.co/OpenUncensored) 开源权重。
 - 内置 Web 控制台改造并启发自 MIT 开源项目 [`jesdga95/basalt`](https://github.com/jesdga95/basalt) 与 [`MiaAI-Lab/sparkDash`](https://github.com/MiaAI-Lab/sparkDash)，完整许可见 [`THIRD_PARTY_LICENSES`](THIRD_PARTY_LICENSES)。
 - License: [MIT](LICENSE)
+
+网友免费分享，值得我们支持——如果这些方案帮到了你，欢迎给上游仓库点个 Star。
